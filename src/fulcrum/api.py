@@ -269,7 +269,10 @@ def fit_arrays(
     missing = [d for d in donor_names if d not in meta_str.index]
     if missing:
         raise ValueError(f"Sample IDs missing from sample_meta: {missing[:5]}")
-    meta_aligned = meta_str.loc[donor_names]
+    meta_aligned = meta_str.loc[donor_names].copy()
+    for col in meta_aligned.columns:
+        if isinstance(meta_aligned[col].dtype, pd.CategoricalDtype):
+            meta_aligned[col] = meta_aligned[col].cat.remove_unused_categories()
 
     # Resolve optional sample_blocks aligned to donor_names (D,)
     blocks_aligned: np.ndarray | None = None
@@ -521,6 +524,7 @@ def fit(
     # Validate sample-level invariance of all covariates referenced in design and block_key
     import re
     tokens = set(re.findall(r"[A-Za-z_][A-Za-z0-9_]*", design))
+    tokens.update(m[1] for m in re.findall(r"""Q\(\s*(['"])([^'"]+)\1\s*\)""", design))
     if block_key is not None:
         tokens.add(block_key)
     design_obs_cols = [c for c in adata.obs.columns if c in tokens and c != sample_key]
