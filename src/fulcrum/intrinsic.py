@@ -254,8 +254,21 @@ def _hc2_gene_test(
     else:
         s2_mod = s2_act
 
-    t_g[act_idx] = proj_g[act_idx] / np.sqrt(np.maximum(s2_mod, 1e-30))
-    p_g[act_idx] = np.clip(2.0 * student_t.sf(np.abs(t_g[act_idx]), df=df_bm), 1e-300, 1.0)
+    t_raw = proj_g[act_idx] / np.sqrt(np.maximum(s2_mod, 1e-30))
+    # Cross-gene median-pooled conservative Peter Hall (1992, Ann. Stat. 20:675-694) monotone skewness adjustment:
+    # Exact signed HC2/CR2 unit influence z_ug -> k3 = sum(z_ug^3), gamma = k3 / s2_mod^(3/2);
+    # reduces identically to t_raw on symmetric data (gamma = 0) and eliminates one-sided skewed-tail false genes.
+    if G_loc is not None and b_loc is not None:
+        z_ug = np.sqrt(inv_1mh)[:, None] * We[:, act_idx]
+    else:
+        z_ug = np.where(act_u, u_xp / np.sqrt(np.maximum(1.0 - h_full, h_tol)), 0.0)[:, None] * e_mat[:, act_idx]
+    k3_g = np.sum(z_ug * z_ug * z_ug, axis=0)
+    gam_raw = k3_g / np.maximum(s2_mod, 1e-30) ** 1.5
+    gam_g = np.full_like(gam_raw, float(np.median(gam_raw))) if len(act_idx) >= eb_min_genes else gam_raw
+    t_hall = t_raw + (gam_g / 6.0) * (1.0 + 2.0 * t_raw * t_raw) + ((gam_g * gam_g) / 27.0) * (t_raw * t_raw * t_raw)
+    t_eff = np.where(t_raw * t_hall > 0.0, np.minimum(np.abs(t_raw), np.abs(t_hall)), 0.0)
+    t_g[act_idx] = t_raw
+    p_g[act_idx] = np.clip(2.0 * student_t.sf(t_eff, df=df_bm), 1e-300, 1.0)
     return p_g, t_g, beta_g, active_g, True
 
 
@@ -1360,9 +1373,34 @@ def test_intrinsic_state_shift(
         design_underpowered = bool(use_perm and q_min_attainable > float(alpha))
     regime = "exact_stratified_permutation" if use_perm else "donor_coupled_orthogonal_rotation"
 
+    # Label-free canonical donor/block order from soft leaf-mass profile qm.C_leaf (independent of string IDs!)
+    _C_ref = np.asarray(qm.C_leaf, dtype=np.float64)
+    _d_sig = [
+        (round(float(np.sum(_C_ref[d])), 4), tuple(np.sort(np.round(_C_ref[d], 5))[::-1].tolist()))
+        for d in range(D)
+    ]
+    _d_ord = np.array(sorted(range(D), key=lambda d: _d_sig[d]), dtype=np.int64)
+    if has_blocks:
+        assert blk_inv_all is not None
+        _Z_blk_i = (blk_inv_all == np.arange(n_blks_all)[:, None]).astype(np.float64)
+        _C_blk = _Z_blk_i @ _C_ref
+        _b_sig = [
+            (round(float(np.sum(_C_blk[b])), 4), tuple(np.sort(np.round(_C_blk[b], 5))[::-1].tolist()))
+            for b in range(n_blks_all)
+        ]
+        _b_ord = np.array(sorted(range(n_blks_all), key=lambda b: _b_sig[b]), dtype=np.int64)
+    else:
+        _b_ord = None
+
+    def _scatter_cols(arr: np.ndarray, ord_idx: np.ndarray) -> np.ndarray:
+        out = np.empty_like(arr)
+        out[:, ord_idx] = arr
+        return out
+
     if use_perm:
         assert batch_strata is not None
-        perm_stream = StratifiedPermutationStream(x_target_for_perm, batch_strata, rng, sample_blocks=sample_blocks)
+        _sb_ord = np.asarray(sample_blocks)[_d_ord] if sample_blocks is not None else None
+        perm_stream = StratifiedPermutationStream(x_target_for_perm[_d_ord], batch_strata[_d_ord], rng, sample_blocks=_sb_ord)
     else:
         perm_stream = None
 
@@ -1375,16 +1413,20 @@ def test_intrinsic_state_shift(
                 draws = perm_stream.sample_random_batch(n_want)
                 nb = int(draws.shape[0])
                 exact_done = False
+            if nb > 0:
+                draws = _scatter_cols(draws, _d_ord)
             perm_Xp = (draws[:, :, None] if q == 1 else draws) if nb > 0 else np.empty((0, D, q), dtype=np.float64)
             if nb == 0:
                 return nb, exact_done, perm_Xp, None, None, None
             if has_blocks:
-                return nb, exact_done, perm_Xp, None, rng_rot.standard_normal((nb, n_blks_all, q)), rng_rot.standard_normal((nb, D, q))
-            return nb, exact_done, perm_Xp, rng_rot.standard_normal((nb, D, q)), None, None
+                assert _b_ord is not None
+                return nb, exact_done, perm_Xp, None, _scatter_cols(rng_rot.standard_normal((nb, n_blks_all, q)), _b_ord), _scatter_cols(rng_rot.standard_normal((nb, D, q)), _d_ord)
+            return nb, exact_done, perm_Xp, _scatter_cols(rng_rot.standard_normal((nb, D, q)), _d_ord), None, None
         nb = int(n_want)
         if has_blocks:
-            return nb, False, None, None, rng.standard_normal((nb, n_blks_all, q)), rng.standard_normal((nb, D, q))
-        return nb, False, None, rng.standard_normal((nb, D, q)), None, None
+            assert _b_ord is not None
+            return nb, False, None, None, _scatter_cols(rng.standard_normal((nb, n_blks_all, q)), _b_ord), _scatter_cols(rng.standard_normal((nb, D, q)), _d_ord)
+        return nb, False, None, _scatter_cols(rng.standard_normal((nb, D, q)), _d_ord), None, None
 
     # Initial batch size (explicit budget if n_draws is provided, else derived Wilson resolution bound)
     cap_draws = max(int(max_draws), 1)

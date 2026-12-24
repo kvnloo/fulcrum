@@ -510,22 +510,23 @@ def laplace_score_newton(
     Returns exact marginal score residual s = u_hat / sigma2_0, identically evaluated for
     both observed and resampled bootstrap counts.
     """
-    s2_safe = np.maximum(sigma2_0, 1e-3)
-    inv_s2 = 1.0 / s2_safe
+    pos = sigma2_0 > 0.0
+    s2_pos = np.where(pos, sigma2_0, 1.0)
+    inv_s2 = 1.0 / s2_pos
     k_safe = np.maximum(kappa, 1e-4)
     lam_k = mu0 / k_safe
     c_k = C / k_safe
-    w_init = s2_safe / (s2_safe + 1.0 / np.maximum(lam_k, 1e-8))
+    w_init = np.where(pos, s2_pos / (s2_pos + 1.0 / np.maximum(lam_k, 1e-8)), 0.0)
     u_lap = np.clip(w_init * np.log((C + 0.5) / (mu0 + 0.5)), -8.0, 8.0)
     for _ in range(max_iter):
         eu = np.exp(np.clip(u_lap, -12.0, 12.0))
         f_val = c_k - lam_k * eu - u_lap * inv_s2
         fp_val = -(lam_k * eu + inv_s2)
-        step = np.clip(-f_val / np.minimum(fp_val, -1e-12), -2.0, 2.0)
+        step = np.where(pos, np.clip(-f_val / np.minimum(fp_val, -1e-12), -2.0, 2.0), 0.0)
         u_lap = np.clip(u_lap + step, -10.0, 10.0)
         if float(np.max(np.abs(step))) < tol:
             break
-    return u_lap * inv_s2
+    return np.where(pos, u_lap * inv_s2, c_k - lam_k)
 
 
 @dataclass
@@ -619,7 +620,7 @@ def fit_null_only_batch(
     sigma2_0, _, _, _ = smyth_eb_shrink(s2_for_eb, np.full(M, df0))
 
     mu0 = np.maximum(np.exp(eta), 1e-8)
-    s2_safe = np.maximum(sigma2_0, 1e-3)[None, :]
+    s2_safe = np.maximum(sigma2_0, 0.0)[None, :]
     W0 = 1.0 / (s2_safe + kappa / mu0)
     score_resid = laplace_score_newton(C, mu0, kappa, sigma2_0[None, :])
     ss0 = np.sum((score_resid * score_resid) / np.maximum(W0, 1e-12), axis=0)

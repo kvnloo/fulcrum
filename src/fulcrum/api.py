@@ -7,29 +7,30 @@ import numpy as np
 import pandas as pd
 import scipy.sparse as sp
 
-from .quantize import TreeNode, QuantizedManifold, build_quantized_manifold, project_leaf_values_streaming
-from .gauge import compute_heat_trace_weights, stage1_cauchy_donor_offsets
-from .glmm import build_design_matrix, fit_null_only_batch
+from .quantize import TreeNode, QuantizedManifold, build_quantized_manifold, effective_depth, project_leaf_values_streaming
+from .gauge import compute_heat_trace_weights, stage1_cauchy_donor_offsets, _cauchy_mode_batch
+from .glmm import build_design_matrix
 from .wfr import normal_bundle_macro_wfr_pullback
-from .calibration import exact_permutation_space_info, run_exchangeable_da_inference
+from .calibration import exact_permutation_space_info
 from .intrinsic import IntrinsicShiftResult, test_intrinsic_state_shift
+from .multires import multiresolution_inference
 
 
 @dataclass
 class FulcrumResult:
     """Result container returned by fulcrum.fit() and fulcrum.fit_arrays()."""
     da_lfc: np.ndarray              # (N,) closure-invariant, EB-regularized log2 fold change (0 for multi-DoF omnibus)
-    da_fdr: np.ndarray              # (N,) posterior-expected cell-level Grenander local FDR (gated by leaf BH)
-    da_score: np.ndarray            # (N,) continuous EB-shrunk posterior abundance shift score (||P @ beta_eb||_2 / ln 2)
+    da_fdr: np.ndarray              # (N,) cell-level family-wise abundance p-value (assigned by hard leaf)
+    da_score: np.ndarray            # (N,) continuous multi-resolution spectral-smoothed abundance shift score
     da_sig: np.ndarray              # (N,) bool significant DA calls (da_fdr <= alpha)
     birth_index: np.ndarray         # (N,) de novo state birth index in [0, 1]
     normal_disp: np.ndarray         # (N,) normal-bundle displacement magnitude
     did_align: bool                 # True if Macro-WFR pullback was applied (align='auto')
     contrast_name: str              # Tested contrast column, omnibus term, or linear contrast
-    calibration_regime: str         # exact_stratified_permutation, latent_wild_mammen_pln_bootstrap, or empty_latent
+    calibration_regime: str         # multires_wild_cluster_bootstrap or empty_latent
     n_leaves: int                   # Number of data-driven manifold leaves M
-    q_star: float                   # Significance level alpha
-    pi0_hat: float                  # Stage-2 unconstrained EB null proportion
+    q_star: float                   # Minimum leaf family-wise p-value across the manifold
+    pi0_hat: float                  # Fraction of manifold leaves not called significant at alpha
     c_hat_log2: float               # Stage-2 compositional gauge shift (log2 scale)
     lam_sure: float                 # SURE-selected spectral witness smoothing parameter
     tau_comp: float                 # Closed-form spectral heat-trace relaxation scale
@@ -45,8 +46,8 @@ class FulcrumResult:
     p_min_attainable: float = 0.0   # Exact minimum attainable permutation p-value (1 / b_orbit for discrete designs)
     design_underpowered_for_alpha: bool = False  # True when p_min_attainable > alpha
     n_draws_used: int = 0           # Exact number of null draws evaluated
-    mc_se_q: float = 0.0            # Achieved worst-case Monte Carlo SE on DA BH q-values (0.0 on exact enum)
-    mc_se_lfdr: float = 0.0         # Achieved worst-case Monte Carlo SE on DA Grenander lfdr (0.0 on exact enum)
+    mc_se_q: float = 0.0            # Monte Carlo SE estimate sqrt(alpha*(1-alpha)/n_draws) on DA p-values
+    mc_se_lfdr: float = 0.0         # Monte Carlo SE estimate on DA p-values
     n_draws_capped: bool = False    # True if sequential self-stopping reached max_draws ceiling
     reference_weight_share: float = 1.0  # Spectral heat-trace gauge weight supporting chosen reference
     alt_reference_lfc_shift: float | None = None  # Alternative reference shift (log2) if ref share < 0.5
@@ -99,7 +100,7 @@ def _build_empty_latent_result(
     donor_names, donor_codes, donor_counts = np.unique(donor_labels, return_inverse=True, return_counts=True)
     donor_codes = donor_codes.astype(np.int32)
     D = len(donor_names)
-    n_eff_donor = float(D / np.sum(1.0 / np.maximum(donor_counts.astype(np.float64), 1.0))) if D > 0 else 0.0
+    n_eff_donor = effective_depth(donor_counts)[0] if D > 0 else 0.0
     w = (1.0 / (float(D) * donor_counts[donor_codes].astype(np.float64))) if N > 0 and D > 0 else np.zeros(N, dtype=np.float64)
     mass_cut = 1.0 - 1.0 / max(n_eff_donor, 2.0)
     node0 = TreeNode(
@@ -288,7 +289,7 @@ def fit_arrays(
     Core NumPy/SciPy API for Fulcrum. Works directly on an embedding matrix Z (N, K),
     per-cell sample IDs (N,), and a sample-level metadata DataFrame indexed by sample ID.
     Pass sample_blocks (length D, aligned with sample_meta or unique sample IDs) for nested/repeated-measures designs.
-    When n_draws=None (default), uses exact sequential self-stopping draws (or exact orbit enumeration on finite designs).
+    When n_draws=None (default), uses exact sequential self-stopping draws (or self-stopping wild cluster bootstrap on finite designs).
     """
     t0 = time.perf_counter()
     if align not in ("auto", "none"):
@@ -403,81 +404,102 @@ def fit_arrays(
             qm.gram_leaves, qm.leaf_masses, qm.n_eff_donor, C_leaf=qm.C_leaf, donor_counts=qm.donor_counts
         )
 
-    # 3. Stage-1 Cauchy compositional donor offsets & contrast-blind null GLMM
+    # 3. Stage-1 Cauchy compositional donor offsets & unified multi-resolution DA inference (q >= 1)
     log_off = stage1_cauchy_donor_offsets(qm.C_leaf, qm.donor_counts, qm.leaf_masses, v_tilde, batch_strata=batch_strata)
-    null_leaf = fit_null_only_batch(qm.C_leaf, log_off, X0, X.shape[1], kappa=qm.kappa_leaf)
-    da_res = run_exchangeable_da_inference(
-        null_leaf,
-        qm.C_leaf,
-        log_off,
-        qm.kappa_leaf,
+    M_leaves = len(qm.leaf_masses)
+    mr = multiresolution_inference(
+        qm,
         X,
-        target_cols,
-        batch_strata,
-        target_is_cat,
-        qm.leaf_masses,
+        list(target_cols),
+        log_off,
         v_tilde,
         eigvals_L,
         eigvecs_L,
-        tau_comp,
-        n_draws=n_draws,
-        alpha=alpha,
-        seed=seed,
+        tau_comp=tau_comp,
+        strata=batch_strata,
         sample_blocks=blocks_aligned,
-        leaf_degrees=np.sum(qm.gram_leaves, axis=1),
+        target_is_categorical=bool(target_is_cat),
+        n_draws=n_draws,
+        alpha=float(alpha),
+        seed=seed,
         device=device,
     )
 
-    if da_res["reference_weight_share"] < 0.5 and da_res["alt_reference_lfc_shift"] is not None:
+    # Exact compositional reference-gauge ambiguity check (on observed leaf effects)
+    inv_ln2 = 1.0 / np.log(2.0)
+    ref_w_share = 1.0
+    alt_shift = None
+    if len(target_cols) == 1 and M_leaves >= 2:
+        se_chk = np.maximum(mr["se_raw"], 1e-8)
+        b_chk = mr["beta_raw"]
+        c_hat_val = float(_cauchy_mode_batch(b_chk[None, :], se_chk[None, :], v_tilde / max(float(np.sum(v_tilde)), 1e-300))[0])
+        b_adj = b_chk + c_hat_val
+        in_mode = np.abs(b_adj) <= 2.0 * se_chk
+        ref_w_share = float(np.sum(v_tilde[in_mode]) / max(float(np.sum(v_tilde)), 1e-300))
+        if ref_w_share < 0.5 and np.any(~in_mode):
+            alt_w = np.where(~in_mode, v_tilde, 0.0)
+            c_alt = float(_cauchy_mode_batch(b_chk[None, :], se_chk[None, :], alt_w / max(float(np.sum(alt_w)), 1e-300))[0])
+            alt_shift = float((c_alt - c_hat_val) * inv_ln2)
+            warnings.warn(
+                f"Compositional reference gauge is ambiguous from proportions alone: only "
+                f"{ref_w_share:.1%} (< 50%, the weighted-median breakdown point) "
+                f"of spectral gauge weight supports the chosen reference mode. Under the competing "
+                f"reference mode, all log2 fold-changes shift by "
+                f"{alt_shift:+.3f} (stored on result.alt_reference_lfc_shift).",
+                UserWarning,
+                stacklevel=2,
+            )
+
+    p_min_att = float(mr["p_min_attainable"])
+    design_underpowered = p_min_att > float(alpha)
+    if design_underpowered:
+        b_orb = int(mr.get("b_orbit", 0))
         warnings.warn(
-            f"Compositional reference gauge is ambiguous from proportions alone: only "
-            f"{da_res['reference_weight_share']:.1%} (< 50%, the weighted-median breakdown point) "
-            f"of spectral gauge weight supports the chosen reference mode. Under the competing "
-            f"reference mode, all log2 fold-changes shift by "
-            f"{da_res['alt_reference_lfc_shift']:+.3f} (stored on result.alt_reference_lfc_shift).",
+            f"Discrete design has only {b_orb} distinct stratified permutation(s) "
+            f"(p_min_attainable={p_min_att:.4g} > alpha={float(alpha):.4g}); "
+            f"exact permutation testing cannot call significance at alpha={float(alpha):.4g}.",
             UserWarning,
             stacklevel=2,
         )
 
-    if da_res["design_underpowered_for_alpha"]:
-        if da_res["p_min_attainable"] > float(alpha):
-            warnings.warn(
-                f"Discrete design has only {da_res['b_orbit']} distinct stratified permutation(s) "
-                f"(p_min_attainable={da_res['p_min_attainable']:.4g} > alpha={float(alpha):.4g}); "
-                f"exact permutation testing cannot call significance at alpha={float(alpha):.4g}.",
-                UserWarning,
-                stacklevel=2,
-            )
-        else:
-            warnings.warn(
-                f"Discrete design has {da_res['b_orbit']} distinct stratified permutation(s) across "
-                f"{int(da_res['leaf_fdr'].shape[0])} leaves (single-leaf BH floor "
-                f"q_min_attainable={da_res['q_min_attainable']:.4g} > alpha={float(alpha):.4g}, "
-                f"p_min_attainable={da_res['p_min_attainable']:.4g}); single isolated shifted leaves "
-                f"cannot reach alpha={float(alpha):.4g}, while multi-leaf shifts remain detectable.",
-                UserWarning,
-                stacklevel=2,
-            )
+    leaf_p = np.asarray(mr["p"], dtype=np.float64)
+    leaf_sig = leaf_p <= float(alpha)
+    n_dr = int(mr["n_draws"])
+    mc_se_est = float(np.sqrt(float(alpha) * (1.0 - float(alpha)) / max(n_dr, 1))) if n_dr > 0 else 0.0
+    da_res = {
+        "leaf_beta_eb": mr["effect"],
+        "leaf_beta_raw": mr["beta_raw"],
+        "leaf_se": mr["se_raw"],
+        "leaf_pval": leaf_p,
+        "leaf_fdr": leaf_p,
+        "leaf_sig": leaf_sig,
+        "calibration_regime": "multires_wild_cluster_bootstrap",
+        "q_star": float(np.min(leaf_p)) if len(leaf_p) > 0 else 1.0,
+        "pi0_hat": float(np.mean(~leaf_sig)) if len(leaf_sig) > 0 else 1.0,
+        "c_hat": float(c_hat_val) if (len(target_cols) == 1 and M_leaves >= 2) else 0.0,
+        "lam_sure": mr["lam_sure"],
+        "n_draws_used": n_dr,
+        "mc_se_q": mc_se_est,
+        "mc_se_lfdr": mc_se_est,
+        "n_draws_capped": False,
+        "p_min_attainable": p_min_att,
+        "q_min_attainable": p_min_att,
+        "design_underpowered_for_alpha": design_underpowered,
+        "reference_weight_share": ref_w_share,
+        "alt_reference_lfc_shift": alt_shift,
+    }
 
-    # 4. Project leaf DA quantities to single cells
-    inv_ln2 = 1.0 / np.log(2.0)
-    leaf_lfc2 = da_res["leaf_beta_eb"] * inv_ln2
-    leaf_neglog10_p = da_res["obs_max_abs"] / np.log(10.0)
-    leaf_eb_vec2 = da_res["leaf_beta_eb_vec"] * inv_ln2
-    r_q_eb = leaf_eb_vec2.shape[1]
-
-    proj_mat = np.column_stack([leaf_lfc2, leaf_neglog10_p, da_res["leaf_lfdr"], leaf_eb_vec2])
+    # 4. Single streaming projection of leaf DA quantities to single cells (zero duplicate projection!)
+    leaf_lfc2 = (mr["effect"] * inv_ln2) if len(target_cols) == 1 else np.zeros(M_leaves, dtype=np.float64)
+    leaf_score2 = mr["size"] * inv_ln2
+    leaf_neglog10_p = -np.log10(np.maximum(np.minimum(leaf_p, mr["obs_doubt"]), 1e-300))
+    proj_mat = np.column_stack([leaf_lfc2, leaf_score2, leaf_neglog10_p])
     cell_proj = project_leaf_values_streaming(Z_work, qm, proj_mat, device=device)
     da_lfc = cell_proj[:, 0]
-    da_neglog10_p = cell_proj[:, 1]
-    da_fdr = np.clip(np.maximum(cell_proj[:, 2], da_res["leaf_fdr"][qm.cell_leaf_hard]), 0.0, 1.0)
-    da_sig = da_fdr <= alpha
-    if r_q_eb == 1:
-        da_score = np.abs(da_lfc)
-    elif r_q_eb > 1:
-        da_score = np.linalg.norm(cell_proj[:, 3 : 3 + r_q_eb], axis=1)
-    else:
-        da_score = np.zeros(N, dtype=np.float64)
+    da_score = np.maximum(cell_proj[:, 1], 0.0)
+    da_neglog10_p = np.maximum(cell_proj[:, 2], 0.0)
+    da_fdr = np.clip(leaf_p[qm.cell_leaf_hard], 0.0, 1.0)
+    da_sig = da_fdr <= float(alpha)
 
     # 5. Optional streamed sparse intrinsic transcriptional state-shift testing
     intr_res: IntrinsicShiftResult | None = None

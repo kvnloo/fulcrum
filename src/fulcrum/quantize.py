@@ -58,6 +58,7 @@ class QuantizedManifold:
     q_cand: int
     mass_cut: float
     leaf_k_eff: np.ndarray | None = None
+    leaf_share: np.ndarray | None = None  # (M,) share of all votes: mixing weights of the soft memberships
 
 
 def _exact_gmm_bayes_cut(piL: float, mL: float, vL: float, mR: float, vR: float) -> float:
@@ -583,7 +584,7 @@ def _project_leaf_values_streaming_serial(
         c_norm2 = torch.sum(C_t * C_t, dim=1)
         inv_2var = torch.as_tensor(1.0 / (2.0 * vars_safe), dtype=torch.float64, device=torch_dev)
         log_prior = torch.as_tensor(
-            np.log(np.maximum(qm.leaf_masses, 1e-30)) - 0.5 * k_det * np.log(vars_safe / med_var),
+            np.log(np.maximum(qm.leaf_masses if qm.leaf_share is None else qm.leaf_share, 1e-30)) - 0.5 * k_det * np.log(vars_safe / med_var),
             dtype=torch.float64,
             device=torch_dev,
         )
@@ -605,7 +606,7 @@ def _project_leaf_values_streaming_serial(
         C64 = np.asarray(qm.leaf_centroids, dtype=np.float64) - z_mean[None, :]
         c_norm2 = np.sum(C64 * C64, axis=1)
         inv_2var = 1.0 / (2.0 * vars_safe)
-        log_prior = np.log(np.maximum(qm.leaf_masses, 1e-30)) - 0.5 * k_det * np.log(vars_safe / med_var)
+        log_prior = np.log(np.maximum(qm.leaf_masses if qm.leaf_share is None else qm.leaf_share, 1e-30)) - 0.5 * k_det * np.log(vars_safe / med_var)
         chunk = int(cpu_chunk_size)
         for start in range(0, N, chunk):
             end = min(start + chunk, N)
@@ -620,6 +621,17 @@ def _project_leaf_values_streaming_serial(
     return out[:, 0] if squeeze else out
 
 
+def effective_depth(donor_counts: np.ndarray) -> tuple[float, float]:
+    """Cells per donor, and in all, that count as evidence when donors count the same: |S| times the harmonic mean depth of the set S of donors for which this is largest. With all donors in S it
+    is Kish's effective number of cells; a donor with next to no cells would lower that number, though it cannot take evidence away, and is left out of the count."""
+    n = np.sort(np.maximum(donor_counts.astype(np.float64), 1.0))[::-1]
+    k = np.arange(1, len(n) + 1)
+    total = k * k / np.cumsum(1.0 / n)
+    lo = len(n) // 2  # majority guard: strictly |S| > D / 2 so no minority of deep donors can capture the tree
+    j = lo + int(np.argmax(total[lo:]))
+    return float(total[j] / k[j]), float(total[j])
+
+
 def _weighted_moments_chunked(
     Z32: np.ndarray,
     w: np.ndarray,
@@ -627,8 +639,8 @@ def _weighted_moments_chunked(
     Z_gpu=None,
     w_gpu=None,
     torch_dev=None,
-) -> tuple[np.ndarray, np.ndarray, float, float]:
-    """Compute exact weighted mean, covariance, mass, and Kish n_eff in streaming chunks (CPU or GPU)."""
+) -> tuple[np.ndarray, np.ndarray, float]:
+    """Compute exact weighted mean, covariance and mass in streaming chunks (CPU or GPU)."""
     n_idx = len(indices)
     K = Z32.shape[1]
     if Z_gpu is not None and n_idx >= 16384:
@@ -637,8 +649,6 @@ def _weighted_moments_chunked(
             idx_t = torch.as_tensor(indices, dtype=torch.long, device=torch_dev)
             w_sub = w_gpu[idx_t]
             mass = float(torch.sum(w_sub).item())
-            w_sq = float(torch.sum(w_sub * w_sub).item())
-            n_eff = (mass * mass) / max(w_sq, 1e-30)
             wn = w_sub / max(mass, 1e-30)
             s1 = torch.zeros(K, dtype=torch.float64, device=torch_dev)
             ch = 131072
@@ -654,12 +664,10 @@ def _weighted_moments_chunked(
             mu = s1.cpu().numpy()
             cov = cov_t.cpu().numpy()
             cov = 0.5 * (cov + cov.T)
-            return mu, cov, mass, n_eff
+            return mu, cov, mass
 
     wi = w[indices]
     mass = float(np.sum(wi))
-    w_sq = float(np.sum(wi * wi))
-    n_eff = (mass * mass) / max(w_sq, 1e-30)
     wn = wi / max(mass, 1e-30)
     if n_idx <= 65536:
         Zi = Z32[indices].astype(np.float64, copy=False)
@@ -680,7 +688,7 @@ def _weighted_moments_chunked(
             Zc = Z32[indices[s:e]].astype(np.float64, copy=False) - mu
             cov += (Zc.T * wn[s:e]) @ Zc
     cov = 0.5 * (cov + cov.T)
-    return mu, cov, mass, n_eff
+    return mu, cov, mass
 
 
 def _effective_rank(cov: np.ndarray, K: int) -> float:
@@ -697,7 +705,7 @@ def build_quantized_manifold(
     device: str = "auto",
 ) -> QuantizedManifold:
     """
-    Deterministic O(N K log M) donor-balanced Schwarz-BIC Ward-PCA quantization + streaming soft accumulation.
+    Deterministic O(N K log M) Schwarz-BIC Ward-PCA quantization + donor-balanced streaming soft accumulation.
     Uses ONE unified split criterion (exact 1D Schwarz BIC > 0) with Smyth-EB-moderated leaf variances,
     scale-invariant effective-rank log-determinants, and exact log-posterior top-q candidate selection.
     """
@@ -710,9 +718,13 @@ def build_quantized_manifold(
     donor_codes = donor_codes.astype(np.int32)
     D = len(donor_names)
 
-    n_eff_donor = float(D / np.sum(1.0 / np.maximum(donor_counts.astype(np.float64), 1.0)))
-    w = 1.0 / (float(D) * donor_counts[donor_codes].astype(np.float64))
-    min_child_mass = 1.0 / max(n_eff_donor, 2.0)
+    # Where the leaves are is put to the vote. A donor with more cells than the effective depth has as many votes as one of that depth, or what is peculiar to it would get leaves of its own.
+    # No cell has more than one vote, or leaves would form around single cells of shallow donors, and seem enriched there. The smallest leaf has one vote per donor. After the tree donors
+    # count the same.
+    n_eff_donor, votes = effective_depth(donor_counts)
+    w = np.minimum(1.0, n_eff_donor / donor_counts)[donor_codes]
+    w /= np.sum(w)
+    min_child_mass = min(1.0 / max(n_eff_donor, 2.0), 0.5)
 
     torch_dev = _resolve_torch_device(device) if (device == "cuda" or N >= 50000) else None
     Z_gpu = None
@@ -723,11 +735,11 @@ def build_quantized_manifold(
         w_gpu = torch.as_tensor(w, dtype=torch.float64, device=torch_dev)
 
     root_idx = np.arange(N, dtype=np.int32)
-    mu0, cov0, m0, ne0 = _weighted_moments_chunked(Z32, w, root_idx, Z_gpu, w_gpu, torch_dev)
+    mu0, cov0, m0 = _weighted_moments_chunked(Z32, w, root_idx, Z_gpu, w_gpu, torch_dev)
     iso0 = max(float(np.trace(cov0)) / max(K, 1), 1e-12)
     keff0 = _effective_rank(cov0, K)
     nodes: list[TreeNode] = [
-        TreeNode(node_id=0, parent=-1, indices=root_idx, mass=m0, n_eff_node=ne0, centroid=mu0, iso_var=iso0, k_eff=keff0, n_cells=N)
+        TreeNode(node_id=0, parent=-1, indices=root_idx, mass=m0, n_eff_node=votes * m0, centroid=mu0, iso_var=iso0, k_eff=keff0, n_cells=N)
     ]
     queue: list[tuple[int, np.ndarray]] = [(0, cov0)]
 
@@ -798,8 +810,8 @@ def build_quantized_manifold(
         if len(idx_L) < 2 or len(idx_R) < 2:
             continue
 
-        muL, covL, mL, neL = _weighted_moments_chunked(Z32, w, idx_L, Z_gpu, w_gpu, torch_dev)
-        muR, covR, mR, neR = _weighted_moments_chunked(Z32, w, idx_R, Z_gpu, w_gpu, torch_dev)
+        muL, covL, mL = _weighted_moments_chunked(Z32, w, idx_L, Z_gpu, w_gpu, torch_dev)
+        muR, covR, mR = _weighted_moments_chunked(Z32, w, idx_R, Z_gpu, w_gpu, torch_dev)
         isoL = max(float(np.trace(covL)) / max(K, 1), 1e-12)
         isoR = max(float(np.trace(covR)) / max(K, 1), 1e-12)
         keffL = _effective_rank(covL, K)
@@ -811,8 +823,8 @@ def build_quantized_manifold(
         node.right = idR
         node.indices = None
 
-        nodes.append(TreeNode(node_id=idL, parent=nid, indices=idx_L, mass=mL, n_eff_node=neL, centroid=muL, iso_var=isoL, k_eff=keffL, n_cells=len(idx_L)))
-        nodes.append(TreeNode(node_id=idR, parent=nid, indices=idx_R, mass=mR, n_eff_node=neR, centroid=muR, iso_var=isoR, k_eff=keffR, n_cells=len(idx_R)))
+        nodes.append(TreeNode(node_id=idL, parent=nid, indices=idx_L, mass=mL, n_eff_node=votes * mL, centroid=muL, iso_var=isoL, k_eff=keffL, n_cells=len(idx_L)))
+        nodes.append(TreeNode(node_id=idR, parent=nid, indices=idx_R, mass=mR, n_eff_node=votes * mR, centroid=muR, iso_var=isoR, k_eff=keffR, n_cells=len(idx_R)))
         queue.append((idL, covL))
         queue.append((idR, covR))
 
@@ -846,8 +858,8 @@ def build_quantized_manifold(
         leaf_iso_vars_arr, _, _, _ = smyth_eb_shrink(np.maximum(leaf_iso_vars_raw, 1e-12), df_iso)
     else:
         leaf_iso_vars_arr = leaf_iso_vars_raw
-    leaf_masses_arr = np.array(leaf_masses, dtype=np.float64)
-    leaf_masses_arr /= np.sum(leaf_masses_arr)
+    leaf_share = np.array(leaf_masses, dtype=np.float64)
+    leaf_share /= np.sum(leaf_share)
 
     q_cand = min(M, max(16, int(math.ceil(2.0 * math.log2(M + 2)))))
     mass_cut = 1.0 - 1.0 / max(n_eff_donor, 2.0)
@@ -858,13 +870,14 @@ def build_quantized_manifold(
         G = np.ones((1, 1), dtype=np.float64)
     elif torch_dev is not None:
         C_leaf, C2_leaf, G, cell_leaf_hard = _streaming_accumulate_cuda(
-            Z_gpu, leaf_centroids_arr, leaf_iso_vars_arr, leaf_masses_arr, w_gpu, donor_codes, D, q_cand, mass_cut, torch_dev, leaf_k_eff=leaf_k_eff_arr
+            Z_gpu, leaf_centroids_arr, leaf_iso_vars_arr, leaf_share, w_gpu, donor_codes, D, q_cand, mass_cut, torch_dev, leaf_k_eff=leaf_k_eff_arr
         )
     else:
         C_leaf, C2_leaf, G, cell_leaf_hard = _streaming_accumulate_cpu(
-            Z32, leaf_centroids_arr, leaf_iso_vars_arr, leaf_masses_arr, w, donor_codes, D, q_cand, mass_cut, leaf_k_eff=leaf_k_eff_arr
+            Z32, leaf_centroids_arr, leaf_iso_vars_arr, leaf_share, w, donor_codes, D, q_cand, mass_cut, leaf_k_eff=leaf_k_eff_arr
         )
 
+    leaf_masses_arr = np.bincount(cell_leaf_hard, weights=1.0 / donor_counts[donor_codes], minlength=M) / D
     del Z_gpu, w_gpu
     kappa_leaf = np.where(C_leaf > 1e-12, np.clip(C2_leaf / np.maximum(C_leaf, 1e-12), 1e-4, 1.0), 1.0)
     return QuantizedManifold(
@@ -886,6 +899,7 @@ def build_quantized_manifold(
         q_cand=q_cand,
         mass_cut=mass_cut,
         leaf_k_eff=leaf_k_eff_arr,
+        leaf_share=leaf_share,
     )
 
 
