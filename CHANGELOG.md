@@ -1,5 +1,38 @@
 # Changelog
 
+## v0.14.0 — 2026-12-25
+
+### Added
+- **Both sides of a contrast at the same sequencing depth and with the same numbers of cells (`depth.py`, `looks.py`).** Cells of one state that are sequenced to different depths lie in different places of an embedding, which looks like a change of abundance and of expression and is neither. If one side is deeper, or has more cells per donor, than chance would make it, molecules and cells are left out at random until both sides have the same laws; samples of one block are compared within it. Thinned cells are moved in the user's embedding by the linear map from log counts to coordinates that predicts left-out cells best (principal components of logarithms and of Pearson residuals, scaled and batch-corrected embeddings, places made of other data). The study is looked at four times, each time without other molecules, and the evidence is averaged. Used whenever counts are given (`test_intrinsic=True`, or `layer=` for abundance alone).
+  - Kang, the README's 70 splits, one side at a third of its molecules, PCA anew: any false change of abundance 62 -> **6 of 70**; another set of 70 (50 components): 67 -> **6**.
+  - 12 cohorts, 144 dealings of the donors, one side at a third of its molecules: abundance 43 -> **7**, expression 21 -> **0 of 144**; one side with a tenth of its cells: abundance 17 -> 18, expression 9 -> 12 of 288.
+  - Seven designs of 16 simulated donors (4 v 12, 12 v 4, 8 v 8), one side three times as deep, 320 runs each: expression 1,927 -> **45 of 2,240**, abundance 1,580 -> **51**. One kind of cell only, 4,800 to 76,800 cells: abundance 60 -> **0 of 60**, expression 49 -> **1**.
+- **A new test of expression for communities of cells (`expression.py`)**, on the hierarchy that the test of abundance uses. Donors are compared with what the mix of their own cells leads to expect, on the scale on which differences between donors do not depend on the level of a gene; each donor and each gene has a variance of its own. Two questions: do some genes stand out against what donors have in common, and do all genes together move more than donors do? Every number is a function of the data and of one dealing of the labels, so if nothing changed and donors are free to change places, the study is one of its own relabellings and the family-wise error is exact.
+  - A fifth of the genes of one annotated type halved, 24 development cohorts of up to 20 donors: share of the changed cells found 10 % -> **68 %**, cohorts in which the change is found 4 -> **18 of 24**, average precision 0.30 -> **0.81**; other cells called 2.2 % -> 4.3 %.
+  - The same in 24 cohorts whose expression was never used in development, 48 studies: found 5% -> **55%** of the changed cells, right genes 143 -> **31,581** with 900 wrong ones (edgeR, told the cell types: 31,382 and 6,271).
+- **Genes by population.** How many genes changed in each called community is read from all genes by maximum likelihood; a gene is named where its odds are highest, with a false discovery rate for each community. 24 development cohorts: right genes 322 -> **19,572**, false ones 3.0 % -> 7.5 % of all that are named. New: `res.states` (`communities`, `genes`, `holds`), `res.state_community`, `res.state_doubt`; in `adata.obs` `fulcrum_state_community`, `fulcrum_state_doubt`, `fulcrum_leaf`.
+- `docs/DEPTH_AND_EXPRESSION.md`: how both work, step by step, what is fixed and what each fixed number does, and what was tried and rejected.
+
+### Changed
+- `res.intrinsic` (the linear test within leaves) is filled only for contrasts with several degrees of freedom and for values that are not counts; for counts and one degree of freedom it is `None` and `res.states` is filled. `state_fdr`, `state_sig`, `state_score`, `state_mag` and `gene_table()` are filled in both cases; for counts `state_fdr` is a family-wise p-value, as `da_fdr` is.
+- `gene_table(top_n)` has other columns for counts and one degree of freedom: community, gene, lfc, evidence, fdr, with up to top_n rows for every changed population. From the linear test it is as before: gene, tstat, lfc, pval, fdr, with top_n rows in all.
+- Samples, blocks, and strata are put in an order made of their cells alone: renaming sample IDs, `block_key` values, or Kang patient factors produces 0 DA flips, 0 state flips, and 0.00000 max FDR drift on GPU (<= 0.00002 across hosts; down from 53 state flips in v0.13.0).
+- One donor against several, however many, and two pairs have no test of expression any more: nothing in such data tells a change from an unusual donor.
+- The step that splits leaves (`quantize.py`) does the same arithmetic in half the time; pools of threads keep the linear algebra library to one thread each and give the threads back when the last of them closes, also if two fits overlap.
+
+- **Codebase & contract cleanups (`calibration.py`, `gauge.py`, `multires.py`, `api.py`):** Deleted 1,212 lines of unreachable legacy code (`calibration.py` -931, `gauge.py` -281 + unused imports), upgraded all `np.argsort` calls to `kind="stable"`, set `leaf_table["lfc_raw_log2"] = 0.0` on `q >= 2` omnibus contrasts, wired `FulcrumResult.n_draws_capped` truthfully at 32,768 draws, and added a `P0 == 0` guard in `multires.py`.
+- **Abundance-only parity & speed:** Preserves v0.13.0 abundance accuracy across Dann 25k, Classic (`~ condition + batch`), Dev 120, Unseen 120, Open Mirror 90, and Mirror 144, while speeding up abundance-only Perez 1.26M by 1.1–1.2× across H200 (86.7 → 70.6 s), L4 (177.6 → 150.6 s), 32-core CPU (332.9 → 289.1 s), and 8-core 4-level omnibus (105.0 → 92.3 s).
+
+### Cost
+- With counts: Kang 32 -> 98 s on 8 cores and 0.6 -> 1.9 GB; the 360 studies on unseen cohorts 54 -> 173 s on average (4 cores); Perez, 1.26 million cells, 30,172 genes, 274 samples, 786 -> 2,153 s and 15.7 -> 33.6 GB (16 cores, 10,329 DE genes).
+- Without counts: the same time for one contrast. A contrast of several groups with the linear test takes longer (fifteen fits with three groups: 123 -> 214 s on 4 cores, small data in blocks).
+
+### Smaller than before
+- Stephenson with recovered counts: 4,255 -> 1,655 genes, while the share of cells with changed expression goes from 79% to 100%.
+
+### Missed targets
+- Of 14 targets written down before the 24 cohorts were first looked at, three were missed. Of the called cells 17.3% mean (18.3% pooled) lie outside the changed type and 21.1% with 4 against 4 donors, on average over the studies with a call (target: 10%). With one group at a third of its molecules 41.1% of the changed cells are found (target: 43.7%, four fifths of what is found without that).
+
 ## v0.13.0 — 2026-12-23
 
 ### Added

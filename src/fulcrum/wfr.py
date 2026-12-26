@@ -1,12 +1,11 @@
 """Two-Pass Pairwise Wasserstein Frechet Barycenter WFR Pullback with Exact Trace James-Stein Shrinkage (CPU/CUDA)."""
 from __future__ import annotations
-from concurrent.futures import ThreadPoolExecutor
 import math
 import os
 import numpy as np
 from scipy.cluster.hierarchy import linkage, fcluster
 from scipy.spatial.distance import pdist
-from .quantize import QuantizedManifold, build_quantized_manifold, _resolve_torch_device
+from .quantize import QuantizedManifold, build_quantized_manifold, _resolve_torch_device, worker_pool
 from .gauge import compute_heat_trace_weights
 
 # Honest runtime/memory scaling switch for very large donor cohorts (D > 512):
@@ -461,7 +460,7 @@ def _pairwise_frechet_one_pass(
             np.add.at(tr_rat_all, ib_c, tr_b)
 
         if n_workers > 1 and n_pairs >= 4096:
-            with ThreadPoolExecutor(max_workers=n_workers) as ex:
+            with worker_pool(n_workers) as ex:
                 for b0 in range(0, len(chunks), n_workers):
                     sub_ch = chunks[b0 : b0 + n_workers]
                     futs = [

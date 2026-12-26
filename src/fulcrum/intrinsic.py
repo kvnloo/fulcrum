@@ -648,7 +648,7 @@ def _scan_expression_exposure(
             if don_vals[d]:
                 vals = np.array(don_vals[d], dtype=np.float64)
                 wts = np.array(don_wts[d], dtype=np.float64)
-                ord_v = np.argsort(vals)
+                ord_v = np.argsort(vals, kind="stable")
                 cw = np.cumsum(wts[ord_v])
                 alpha_n[d] = float(vals[ord_v[min(int(np.searchsorted(cw, 0.5 * cw[-1])), len(vals) - 1)]])
         if np.any(act_d):
@@ -1399,7 +1399,12 @@ def test_intrinsic_state_shift(
 
     if use_perm:
         assert batch_strata is not None
-        _sb_ord = np.asarray(sample_blocks)[_d_ord] if sample_blocks is not None else None
+        if has_blocks and _b_ord is not None and blk_inv_all is not None:
+            _inv_b = np.empty(n_blks_all, dtype=np.int64)
+            _inv_b[_b_ord] = np.arange(n_blks_all)
+            _sb_ord = _inv_b[blk_inv_all][_d_ord]
+        else:
+            _sb_ord = None
         perm_stream = StratifiedPermutationStream(x_target_for_perm[_d_ord], batch_strata[_d_ord], rng, sample_blocks=_sb_ord)
     else:
         perm_stream = None

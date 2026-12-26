@@ -1,19 +1,24 @@
 """Public AnnData and NumPy API for Fulcrum."""
 from __future__ import annotations
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 import time
 import warnings
 import numpy as np
 import pandas as pd
 import scipy.sparse as sp
 
-from .quantize import TreeNode, QuantizedManifold, build_quantized_manifold, effective_depth, project_leaf_values_streaming
+from .quantize import _cpu_worker_budget, TreeNode, QuantizedManifold, build_quantized_manifold, effective_depth, project_leaf_values_streaming
 from .gauge import compute_heat_trace_weights, stage1_cauchy_donor_offsets, _cauchy_mode_batch
 from .glmm import build_design_matrix
 from .wfr import normal_bundle_macro_wfr_pullback
 from .calibration import exact_permutation_space_info
+from .depth import both_sides_alike, mixed, within_blocks
+from .expression import StateChanges, StateTest, in_rows
 from .intrinsic import IntrinsicShiftResult, test_intrinsic_state_shift
+from .looks import together
 from .multires import multiresolution_inference
+
+LOOKS = 4                        # at a study from which molecules or cells have to be left out at random: the more, the less a result hangs on chance (by the square root), and the longer it takes
 
 
 @dataclass
@@ -36,12 +41,12 @@ class FulcrumResult:
     tau_comp: float                 # Closed-form spectral heat-trace relaxation scale
     elapsed_s: float                # Wall-clock runtime in seconds
     leaf_table: pd.DataFrame        # Per-leaf summary table (M rows)
-    manifold: QuantizedManifold     # Fitted quantized manifold
-    state_score: np.ndarray | None = None
-    state_fdr: np.ndarray | None = None
-    state_sig: np.ndarray | None = None
-    state_mag: np.ndarray | None = None
-    intrinsic: IntrinsicShiftResult | None = None
+    manifold: QuantizedManifold     # Fitted quantized manifold. Cells that were left out to even the numbers of cells have a leaf, but weight 0, and are not in its counts
+    state_score: np.ndarray | None = None      # (N,) continuous score of a change of expression, to rank cells by
+    state_fdr: np.ndarray | None = None        # (N,) cell-level family-wise p-value of a change of expression (linear test: BH q-value)
+    state_sig: np.ndarray | None = None        # (N,) bool significant changes of expression (state_fdr <= alpha)
+    state_mag: np.ndarray | None = None        # (N,) expected standard deviation of the genes' log2 fold-changes (linear test: size of the shift)
+    intrinsic: IntrinsicShiftResult | None = None  # the linear test: contrasts with several degrees of freedom, and values that are not counts
     gene_names: np.ndarray | None = None
     p_min_attainable: float = 0.0   # Exact minimum attainable permutation p-value (1 / b_orbit for discrete designs)
     design_underpowered_for_alpha: bool = False  # True when p_min_attainable > alpha
@@ -54,9 +59,19 @@ class FulcrumResult:
     da_neglog10_p: np.ndarray | None = None  # (N,) -log10 tail abundance shift score
     intrinsic_skipped_non_count: bool = False
     intrinsic_skipped_reason: str | None = None
+    state_doubt: np.ndarray | None = None      # (N,) probability that the expression of the cell's population did not change
+    state_community: np.ndarray | None = None  # (N,) the changed community a called cell belongs to, -1 elsewhere
+    states: StateChanges | None = None         # changed communities and their genes (contrasts with one degree of freedom)
 
     def gene_table(self, top_n: int = 30) -> pd.DataFrame:
-        """Return top genes driving intrinsic transcriptional state shifts."""
+        """The top_n genes with the strongest evidence for every changed community, each gene where it most probably changed (community, gene, lfc, evidence: the logarithm of the odds that it
+        changed there, fdr). From the linear test, that is for a contrast with several degrees of freedom or values that are not counts: the top_n genes over all populations (gene, tstat, lfc,
+        pval, fdr). Genes without names are called gene_0, gene_1 and so on."""
+        if self.states is not None:
+            df = self.states.genes.groupby("community", sort=False).head(top_n).reset_index(drop=True)
+            at = df["gene"].to_numpy(dtype=np.int64)
+            df["gene"] = self.gene_names[at] if self.gene_names is not None else [f"gene_{i}" for i in at]
+            return df
         if self.intrinsic is None:
             if self.intrinsic_skipped_non_count:
                 raise ValueError(
@@ -222,48 +237,44 @@ def _build_empty_latent_result(
 
 
 def _detect_non_count_matrix(X_expr) -> tuple[bool, str]:
-    """Exact zero-heuristic non-count check over ALL nonzero entries (streaming, never a prefix sample)."""
+    """Counts are whole numbers >= 0, and not only 0 and 1. Every value is looked at, block by block."""
     if X_expr is None:
         return False, ""
     if sp.issparse(X_expr):
         data = np.asarray(X_expr.data)
-        if data.size == 0:
-            return False, ""
-        if np.issubdtype(data.dtype, np.floating):
-            if np.any(~np.isfinite(data)) or np.any(data < 0.0) or np.any(data != np.floor(data)):
-                return True, "expression matrix contains non-integer or negative values"
-        elif np.any(data < 0):
-            return True, "expression matrix contains negative values"
-        nz = data[data != 0]
-        if nz.size > 0 and float(np.min(nz)) == 1.0 and float(np.max(nz)) == 1.0:
-            return True, "expression matrix is strictly binary (0/1 only)"
-        return False, ""
-    n_rows = int(X_expr.shape[0])
-    min_nz = np.inf
-    max_nz = -np.inf
-    any_nz = False
-    for s in range(0, n_rows, 8192):
-        blk = X_expr[s : min(s + 8192, n_rows)]
+        blocks = (data[s : s + 2 ** 24] for s in range(0, data.size, 2 ** 24))
+    else:
+        blocks = (X_expr[s : s + 8192] for s in range(0, int(X_expr.shape[0]), 8192))
+    lo, hi = np.inf, -np.inf
+    for blk in blocks:
         arr = np.asarray(blk.data) if sp.issparse(blk) else np.asarray(blk)
-        if arr.size == 0:
-            continue
-        if np.issubdtype(arr.dtype, np.floating):
-            if np.any(~np.isfinite(arr)) or np.any(arr < 0.0) or np.any(arr != np.floor(arr)):
-                return True, "expression matrix contains non-integer or negative values"
-        elif np.any(arr < 0):
-            return True, "expression matrix contains negative values"
+        if np.issubdtype(arr.dtype, np.floating) and not (np.isfinite(arr).all() and (arr >= 0).all() and np.array_equal(arr, np.floor(arr))):
+            return True, "expression matrix contains non-integer or negative values"
         nz = arr[arr != 0]
         if nz.size > 0:
-            any_nz = True
-            lo = float(np.min(nz))
-            hi = float(np.max(nz))
-            if lo < min_nz:
-                min_nz = lo
-            if hi > max_nz:
-                max_nz = hi
-    if any_nz and min_nz == 1.0 and max_nz == 1.0:
+            lo, hi = min(lo, float(np.min(nz))), max(hi, float(np.max(nz)))
+        if lo < 0.0:
+            return True, "expression matrix contains negative values"
+    if lo == 1.0 and hi == 1.0:
         return True, "expression matrix is strictly binary (0/1 only)"
     return False, ""
+
+
+def _by_content(Z: np.ndarray, donor: np.ndarray, D: int) -> np.ndarray:
+    """The samples in an order that hangs on their cells alone: on how many they are, then on a sum of hashes of their places (whole numbers modulo 2^64: the same in any order of the
+    cells)."""
+    total, axis = np.zeros(D, dtype=np.uint64), mixed(np.arange(1, Z.shape[1] + 1, dtype=np.uint64))
+    for i in range(0, len(Z), 2 ** 16):
+        bits = (np.asarray(Z[i:i + 2 ** 16], dtype=np.float32) + np.float32(0)).view(np.uint32).astype(np.uint64)              # 0 is 0, whatever its sign
+        np.add.at(total, donor[i:i + 2 ** 16], mixed(mixed(bits) @ axis))
+    return np.lexsort((total, np.bincount(donor, minlength=D)))
+
+
+def _by_name(qm: QuantizedManifold, names: np.ndarray) -> QuantizedManifold:
+    """The manifold with its samples in the order of their names again; names: those of the samples of qm, one after the other."""
+    order = np.argsort(names)
+    return replace(qm, donor_names=names[order], donor_codes=np.argsort(order)[qm.donor_codes].astype(qm.donor_codes.dtype), donor_counts=qm.donor_counts[order], C_leaf=qm.C_leaf[order],
+                   C2_leaf=qm.C2_leaf[order], kappa_leaf=qm.kappa_leaf[order])
 
 
 def fit_arrays(
@@ -290,6 +301,11 @@ def fit_arrays(
     per-cell sample IDs (N,), and a sample-level metadata DataFrame indexed by sample ID.
     Pass sample_blocks (length D, aligned with sample_meta or unique sample IDs) for nested/repeated-measures designs.
     When n_draws=None (default), uses exact sequential self-stopping draws (or self-stopping wild cluster bootstrap on finite designs).
+
+    X_expr: counts, cells x genes: whole numbers (if an estimate of ambient RNA was taken away, first round them up or down at random). With them both sides of a contrast with one degree of
+    freedom are compared at the same sequencing depth and with the same numbers of cells per donor (fulcrum.depth), whether or not changes of expression are asked for (test_intrinsic,
+    fulcrum.expression). Values that are not counts, and contrasts with several degrees of freedom, have a linear test (fulcrum.intrinsic); exposure_norm, and n_draws as far as expression is
+    concerned, belong to that test.
     """
     t0 = time.perf_counter()
     if align not in ("auto", "none"):
@@ -318,13 +334,15 @@ def fit_arrays(
             if not np.all(np.isfinite(X_expr)):
                 raise ValueError("X_expr contains NaN or infinite values.")
 
-    donor_labels = np.asarray(sample_ids, dtype=str)
-    donor_names = np.unique(donor_labels)
+    donor_names, donor = np.unique(np.asarray(sample_ids, dtype=str), return_inverse=True)
     meta_str = sample_meta.copy()
     meta_str.index = meta_str.index.astype(str)
     missing = [d for d in donor_names if d not in meta_str.index]
     if missing:
         raise ValueError(f"Sample IDs missing from sample_meta: {missing[:5]}")
+    # Samples, blocks and strata are put in an order that hangs on the cells alone: no result changes, not even in its last digit, if they are called something else
+    order = _by_content(Z_chk, donor, len(donor_names))
+    donor_names, donor_labels = donor_names[order], np.array([f"{i:09d}" for i in range(len(order))])[np.argsort(order)[donor]]
     meta_aligned = meta_str.loc[donor_names].copy()
     for col in meta_aligned.columns:
         if isinstance(meta_aligned[col].dtype, pd.CategoricalDtype):
@@ -343,15 +361,17 @@ def fit_arrays(
                 sb_s = pd.Series(sb_arr, index=meta_str.index)
                 blocks_aligned = sb_s.loc[donor_names].to_numpy()
             elif len(sb_arr) == len(donor_names):
-                blocks_aligned = sb_arr
+                blocks_aligned = sb_arr[order]                       # they came in the order of the sorted names
             else:
                 raise ValueError(f"sample_blocks length ({len(sb_arr)}) must match sample_meta ({len(meta_str)}) or unique samples ({len(donor_names)}).")
         if pd.isna(blocks_aligned).any():
             raise ValueError("sample_blocks contains missing/NaN values.")
+        blocks_aligned = pd.factorize(blocks_aligned)[0]
 
     X, col_names, target_cols, batch_strata, target_is_cat, contrast_label = build_design_matrix(
         meta_aligned, design, contrast
     )
+    batch_strata = None if batch_strata is None else pd.factorize(batch_strata)[0].astype(np.int32)
 
     # Handle empty (N, 0) latent embeddings cleanly without inventing structure
     if Z_chk.shape[1] == 0:
@@ -361,7 +381,7 @@ def fit_arrays(
             UserWarning,
             stacklevel=2,
         )
-        return _build_empty_latent_result(
+        nothing = _build_empty_latent_result(
             N=int(Z_chk.shape[0]),
             donor_labels=donor_labels,
             X=X,
@@ -376,54 +396,91 @@ def fit_arrays(
             gene_names=gene_names,
             t0=t0,
         )
+        nothing.manifold = _by_name(nothing.manifold, donor_names)
+        return nothing
 
     tset = set(target_cols)
     nuis_cols = [j for j in range(X.shape[1]) if j not in tset]
     X0 = X[:, nuis_cols]
 
-    # 1. Initial quantization & donor-replicated spectral heat-trace weights
+    # 1. Initial quantization; both sides of the contrast with the same sequencing depth and numbers of cells
     qm = build_quantized_manifold(Z, donor_labels, device=device)
-    v_tilde, eigvals_L, eigvecs_L, tau_comp = compute_heat_trace_weights(
-        qm.gram_leaves, qm.leaf_masses, qm.n_eff_donor, C_leaf=qm.C_leaf, donor_counts=qm.donor_counts
-    )
-
-    # 2. Smooth Stratum-Coupled Leave-One-Sample/Block-Out Macro-WFR Pullback
-    Z_work = Z
-    birth_idx = np.zeros(len(donor_labels), dtype=np.float64)
-    normal_disp = np.zeros(len(donor_labels), dtype=np.float64)
-    did_align = False
-    _n_align_blocks = len(np.unique(blocks_aligned)) if blocks_aligned is not None else len(qm.donor_names)
-    if align == "auto" and len(qm.leaf_masses) >= 2 and _n_align_blocks >= 2:
-        Z_aligned, birth_idx, normal_disp = normal_bundle_macro_wfr_pullback(
-            Z, qm, eigvals_L, eigvecs_L, tau_comp, batch_strata=batch_strata, sample_blocks=blocks_aligned, device=device
+    _is_nc, _nc_reason = _detect_non_count_matrix(X_expr)
+    counted = X_expr is not None and not _is_nc and len(target_cols) == 1
+    if _is_nc and not test_intrinsic:
+        warnings.warn(f"Abundance is compared without bringing the donors to the same sequencing depth, because the {_nc_reason}.", UserWarning, stacklevel=2)
+    elif X_expr is not None and not _is_nc and len(target_cols) >= 2:
+        warnings.warn(
+            "Equal-depth thinning and the hierarchical count expression test apply to 1-DOF contrasts; "
+            "multi-DOF omnibus contrasts test abundance without depth thinning and use the linear expression fallback.",
+            UserWarning,
+            stacklevel=2,
         )
-        did_align = True
-        Z_work = Z_aligned
-        qm = build_quantized_manifold(Z_work, donor_labels, device=device)
+    fewer, test, looks = None, None, 1
+    if counted:
+        X_expr = in_rows(X_expr)
+        x = X[:, target_cols[0]].astype(np.float64)
+        fewer = both_sides_alike(np.asarray(Z), X_expr, qm.donor_codes, qm.cell_leaf_hard, x, within_blocks(x, X0, blocks_aligned), seed, _cpu_worker_budget())
+        looks = 1 if fewer is None else LOOKS
+        if test_intrinsic:                                           # other values than counts, and contrasts with several degrees of freedom, have a linear test
+            test = StateTest(X_expr, qm.donor_codes, X, target_cols[0], strata=batch_strata, sample_blocks=blocks_aligned, alpha=float(alpha), seed=seed, looks=looks)
+    _n_align_blocks = len(np.unique(blocks_aligned)) if blocks_aligned is not None else len(qm.donor_names)
+    counts, looked = X_expr, []
+    for look in reversed(range(looks)):                              # molecules and cells are left out at random, each time others: the populations of the last look are reported, with what all find
+        labels, stay, stand = donor_labels, slice(None), slice(None)
+        if fewer is not None:
+            Z, counts, stay, stand = fewer(look)                     # for each cell that goes one that stays stands
+            labels = donor_labels[stay]
+            qm = build_quantized_manifold(Z, labels, device=device)
         v_tilde, eigvals_L, eigvecs_L, tau_comp = compute_heat_trace_weights(
             qm.gram_leaves, qm.leaf_masses, qm.n_eff_donor, C_leaf=qm.C_leaf, donor_counts=qm.donor_counts
         )
 
-    # 3. Stage-1 Cauchy compositional donor offsets & unified multi-resolution DA inference (q >= 1)
-    log_off = stage1_cauchy_donor_offsets(qm.C_leaf, qm.donor_counts, qm.leaf_masses, v_tilde, batch_strata=batch_strata)
+        # 2. Smooth Stratum-Coupled Leave-One-Sample/Block-Out Macro-WFR Pullback
+        Z_work = Z
+        birth_idx = np.zeros(len(labels), dtype=np.float64)
+        normal_disp = np.zeros(len(labels), dtype=np.float64)
+        did_align = False
+        if align == "auto" and len(qm.leaf_masses) >= 2 and _n_align_blocks >= 2:
+            Z_work, birth_idx, normal_disp = normal_bundle_macro_wfr_pullback(
+                Z, qm, eigvals_L, eigvecs_L, tau_comp, batch_strata=batch_strata, sample_blocks=blocks_aligned, device=device
+            )
+            did_align = True
+            qm = build_quantized_manifold(Z_work, labels, device=device)
+            v_tilde, eigvals_L, eigvecs_L, tau_comp = compute_heat_trace_weights(
+                qm.gram_leaves, qm.leaf_masses, qm.n_eff_donor, C_leaf=qm.C_leaf, donor_counts=qm.donor_counts
+            )
+
+        # 3. Stage-1 Cauchy compositional donor offsets; unified multi-resolution DA inference (q >= 1); expression
+        log_off = stage1_cauchy_donor_offsets(qm.C_leaf, qm.donor_counts, qm.leaf_masses, v_tilde, batch_strata=batch_strata)
+        mr = multiresolution_inference(
+            qm,
+            X,
+            list(target_cols),
+            log_off,
+            v_tilde,
+            eigvals_L,
+            eigvecs_L,
+            tau_comp=tau_comp,
+            strata=batch_strata,
+            sample_blocks=blocks_aligned,
+            target_is_categorical=bool(target_is_cat),
+            n_draws=n_draws,
+            alpha=float(alpha),
+            seed=seed,
+            device=device,
+        )
+        weights = np.zeros(len(donor_labels))
+        weights[stay] = qm.cell_weights
+        qm = replace(qm, cell_leaf_hard=qm.cell_leaf_hard[stand], donor_codes=qm.donor_codes[stand], cell_weights=weights)       # of all cells again
+        seen = None if test is None else test.look(counts, qm.cell_leaf_hard, qm, look, stay)
+        looked.append((qm.cell_leaf_hard, {what: mr[what] for what in ("p", "obs_doubt", "effect", "size")} | ({} if seen is None else {"state_p": seen.p, "doubt": seen.doubt, "expected": seen.expected})))
+        if look > 0:
+            seen = counts = None
+
     M_leaves = len(qm.leaf_masses)
-    mr = multiresolution_inference(
-        qm,
-        X,
-        list(target_cols),
-        log_off,
-        v_tilde,
-        eigvals_L,
-        eigvecs_L,
-        tau_comp=tau_comp,
-        strata=batch_strata,
-        sample_blocks=blocks_aligned,
-        target_is_categorical=bool(target_is_cat),
-        n_draws=n_draws,
-        alpha=float(alpha),
-        seed=seed,
-        device=device,
-    )
+    found = {what: together(looked, what) for what in looked[-1][1]}
+    mr |= {what: found[what][1] for what in ("p", "obs_doubt", "effect", "size")}
 
     # Exact compositional reference-gauge ambiguity check (on observed leaf effects)
     inv_ln2 = 1.0 / np.log(2.0)
@@ -481,7 +538,7 @@ def fit_arrays(
         "n_draws_used": n_dr,
         "mc_se_q": mc_se_est,
         "mc_se_lfdr": mc_se_est,
-        "n_draws_capped": False,
+        "n_draws_capped": bool(mr.get("n_draws_capped", False)),
         "p_min_attainable": p_min_att,
         "q_min_attainable": p_min_att,
         "design_underpowered_for_alpha": design_underpowered,
@@ -494,11 +551,11 @@ def fit_arrays(
     leaf_score2 = mr["size"] * inv_ln2
     leaf_neglog10_p = -np.log10(np.maximum(np.minimum(leaf_p, mr["obs_doubt"]), 1e-300))
     proj_mat = np.column_stack([leaf_lfc2, leaf_score2, leaf_neglog10_p])
-    cell_proj = project_leaf_values_streaming(Z_work, qm, proj_mat, device=device)
+    cell_proj = project_leaf_values_streaming(Z_work, qm, proj_mat, device=device)[stand]
     da_lfc = cell_proj[:, 0]
     da_score = np.maximum(cell_proj[:, 1], 0.0)
     da_neglog10_p = np.maximum(cell_proj[:, 2], 0.0)
-    da_fdr = np.clip(leaf_p[qm.cell_leaf_hard], 0.0, 1.0)
+    da_fdr = np.clip(found["p"][0], 0.0, 1.0)
     da_sig = da_fdr <= float(alpha)
 
     # 5. Optional streamed sparse intrinsic transcriptional state-shift testing
@@ -506,7 +563,6 @@ def fit_arrays(
     intrinsic_skipped_nc = False
     intrinsic_skipped_reason: str | None = None
     if test_intrinsic and X_expr is not None:
-        _is_nc, _nc_reason = _detect_non_count_matrix(X_expr)
         if _is_nc and not allow_non_count:
             warnings.warn(
                 f"Intrinsic state-shift testing skipped because {_nc_reason}. "
@@ -516,7 +572,11 @@ def fit_arrays(
             )
             intrinsic_skipped_nc = True
             intrinsic_skipped_reason = _nc_reason
-    if test_intrinsic and X_expr is not None and not intrinsic_skipped_nc:
+    states: StateChanges | None = None
+    if test is not None:
+        seen.p, seen.doubt, seen.expected = (found[what][1] for what in ("state_p", "doubt", "expected"))
+        states = test.result(seen, qm, found["state_p"][0])
+    elif test_intrinsic and X_expr is not None and not intrinsic_skipped_nc:
         intr_res = test_intrinsic_state_shift(
             Z_work, X_expr, qm, X, target_cols, batch_strata, target_is_cat,
             alpha=alpha, n_draws=n_draws, seed=seed, device=device, sample_blocks=blocks_aligned, exposure_norm=exposure_norm, expression_source=expression_source,
@@ -527,7 +587,7 @@ def fit_arrays(
         "mass": qm.leaf_masses,
         "heat_trace_weight": v_tilde,
         "lfc_log2": leaf_lfc2,
-        "lfc_raw_log2": da_res["leaf_beta_raw"] * inv_ln2,
+        "lfc_raw_log2": (da_res["leaf_beta_raw"] * inv_ln2) if len(target_cols) == 1 else np.zeros(M_leaves, dtype=np.float64),
         "se_log2": da_res["leaf_se"] * inv_ln2,
         "pval": da_res["leaf_pval"],
         "fdr": da_res["leaf_fdr"],
@@ -539,14 +599,25 @@ def fit_arrays(
         leaf_df["state_fdr"] = intr_res.leaf_fdr
         leaf_df["state_sig"] = intr_res.leaf_sig
         leaf_df["state_mag"] = intr_res.leaf_shift_mag
+    state_score = state_fdr = state_sig = state_mag = state_doubt = state_community = None
+    if states is not None:
+        at = qm.cell_leaf_hard
+        leaf_df["state_pval"], leaf_df["state_fdr"], leaf_df["state_sig"] = states.p, states.p, states.p <= alpha                  # family-wise, as for abundance
+        leaf_df["state_doubt"], leaf_df["state_mag"], leaf_df["state_community"] = states.doubt, states.size, states.community
+        state_fdr, state_doubt, state_mag = found["state_p"][0], found["doubt"][0], found["expected"][0] * test.per_unit
+        state_sig = state_fdr <= alpha
+        state_community = np.where(state_sig, states.community[at], -1)
+        state_score = project_leaf_values_streaming(Z_work, qm, -np.log10(np.maximum(states.doubt, 1e-300)), device=device)[stand]
+    elif intr_res is not None:
+        state_score, state_fdr, state_sig, state_mag = intr_res.cell_score, intr_res.cell_fdr, intr_res.cell_sig, intr_res.cell_shift_mag
 
     return FulcrumResult(
         da_lfc=da_lfc,
         da_fdr=da_fdr,
         da_score=da_score,
         da_sig=da_sig,
-        birth_index=birth_idx,
-        normal_disp=normal_disp,
+        birth_index=birth_idx[stand],
+        normal_disp=normal_disp[stand],
         did_align=did_align,
         contrast_name=contrast_label,
         calibration_regime=da_res["calibration_regime"],
@@ -558,11 +629,14 @@ def fit_arrays(
         tau_comp=tau_comp,
         elapsed_s=time.perf_counter() - t0,
         leaf_table=leaf_df,
-        manifold=qm,
-        state_score=intr_res.cell_score if intr_res is not None else None,
-        state_fdr=intr_res.cell_fdr if intr_res is not None else None,
-        state_sig=intr_res.cell_sig if intr_res is not None else None,
-        state_mag=intr_res.cell_shift_mag if intr_res is not None else None,
+        manifold=_by_name(qm, donor_names),
+        state_score=state_score,
+        state_fdr=state_fdr,
+        state_sig=state_sig,
+        state_mag=state_mag,
+        state_doubt=state_doubt,
+        state_community=state_community,
+        states=states,
         intrinsic=intr_res,
         gene_names=np.asarray(gene_names, dtype=str) if gene_names is not None else None,
         p_min_attainable=float(da_res["p_min_attainable"]),
@@ -601,6 +675,8 @@ def fit(
     Drop-in AnnData API for zero-tuning continuous manifold DA and transcriptional state-shift testing.
     Supports nested/repeated-measures cohorts via block_key (e.g. block_key='patient_id' when sample_key='biopsy_id'),
     multi-DoF omnibus tests, linear contrast expressions, and backed ('r') AnnData objects.
+    layer: where the counts are. Name it for the test of abundance, too: if donors on one side of the contrast were sequenced more deeply or have more cells, both sides are then compared at
+    the same depth and with the same numbers of cells.
     """
     if copy:
         adata = adata.copy()
@@ -650,7 +726,7 @@ def fit(
     gnames = None
     expr_source = "X"
     eff_exposure_norm = exposure_norm
-    if test_intrinsic:
+    if test_intrinsic or layer is not None:                          # counts also serve to compare abundance at the same sequencing depth
         if layer is not None:
             if layer not in adata.layers:
                 raise KeyError(f"layer={layer!r} not found in adata.layers ({list(adata.layers.keys())})")
@@ -716,6 +792,10 @@ def fit(
             adata.obs["fulcrum_state_fdr"] = res.state_fdr
             adata.obs["fulcrum_state_sig"] = res.state_sig
             adata.obs["fulcrum_state_mag"] = res.state_mag
+        if res.states is not None:
+            adata.obs["fulcrum_state_doubt"] = res.state_doubt
+            adata.obs["fulcrum_state_community"] = res.state_community
+            adata.obs["fulcrum_leaf"] = res.manifold.cell_leaf_hard
         adata.uns["fulcrum"] = {
             "contrast_name": res.contrast_name,
             "calibration_regime": res.calibration_regime,
@@ -739,6 +819,12 @@ def fit(
             "alt_reference_lfc_shift": res.alt_reference_lfc_shift,
             "leaf_table": res.leaf_table,
         }
+        if res.states is not None:
+            adata.uns["fulcrum"]["state_n_draws_used"] = res.states.sets
+            adata.uns["fulcrum"]["state_communities"] = res.states.communities
+            adata.uns["fulcrum"]["state_community_holds"] = res.states.holds
+            adata.uns["fulcrum"]["state_genes"] = res.gene_table(top_n=len(gnames))
+            adata.uns["fulcrum"]["expression_source"] = expr_source
         if res.intrinsic is not None:
             adata.uns["fulcrum"]["state_n_draws_used"] = res.intrinsic.n_draws_used
             adata.uns["fulcrum"]["state_mc_se"] = res.intrinsic.mc_se

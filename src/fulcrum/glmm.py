@@ -10,6 +10,24 @@ import patsy
 from scipy.special import digamma, polygamma
 
 
+def nuisance_basis(
+    X0: np.ndarray,
+    rtol: float = 1e-10,
+    full_matrices: bool = False,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Orthonormal basis Q for col(X0) and (if full_matrices=True) its complement B; safe for 0-column X0."""
+    X0 = np.asarray(X0, dtype=np.float64)
+    D = X0.shape[0]
+    if X0.shape[1] == 0:
+        Q = np.zeros((D, 0), dtype=np.float64)
+        return (Q, np.eye(D, dtype=np.float64)) if full_matrices else (Q, np.zeros((D, 0), dtype=np.float64))
+    U, s, _ = np.linalg.svd(X0, full_matrices=full_matrices)
+    rank = int(np.sum(s > rtol * s[0])) if (s.size > 0 and s[0] > 0.0) else 0
+    if full_matrices:
+        return U[:, :rank], U[:, rank:]
+    return U[:, :rank], np.zeros((D, 0), dtype=np.float64)
+
+
 def _parse_linear_contrast_expr(expr: str, col_names: list[str]) -> np.ndarray | None:
     """Parse simple linear contrast expressions like 'group[T.C] - group[T.B]' or '0.5*a + 0.5*b - c'."""
     s = expr.strip()

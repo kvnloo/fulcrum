@@ -1,9 +1,15 @@
 """Deterministic O(N K log M) Schwarz-BIC Ward-PCA quantization with streaming CPU/CUDA acceleration."""
 from __future__ import annotations
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 from dataclasses import dataclass
+from functools import lru_cache
 import math
+import threading
 import numpy as np
+import scipy.linalg  # noqa: F401  (loaded before the thread settings of the libraries are looked up)
 import scipy.sparse as sp
+from threadpoolctl import ThreadpoolController
 
 
 def _resolve_torch_device(device: str):
@@ -138,51 +144,34 @@ def _hist_em_3start(
     L_ok = L_all[ok]
     pL0 = pL0[ok]
     pR0 = pR0[ok]
-    px = p * x
+    # The log odds of the two components are a quadratic in x: a step needs one logistic function per bin and the sums of 1, z and z^2 on both sides
+    z = x - tot_x
+    powers = np.stack((np.ones_like(z), z, z * z))
+    tol_v = np.finfo(np.float64).tiny
+
+    def moments(w):
+        s = w @ powers.T
+        m = s[:, 1] / np.maximum(s[:, 0], tol_v)
+        return s[:, 0], m, np.maximum(s[:, 2] / np.maximum(s[:, 0], tol_v) - m * m, v_floor)
+
     piL = np.clip(pL0, 1e-3, 1.0 - 1e-3)
-    mL = (L_ok @ px) / pL0
-    mR = ((~L_ok) @ px) / pR0
-    dxL = x[None, :] - mL[:, None]
-    dxR = x[None, :] - mR[:, None]
-    vL = np.maximum(((L_ok * p[None, :]) * (dxL * dxL)).sum(axis=1) / pL0, v_floor)
-    vR = np.maximum((((~L_ok) * p[None, :]) * (dxR * dxR)).sum(axis=1) / pR0, v_floor)
+    _, mL, vL = moments(L_ok * p)
+    _, mR, vR = moments((~L_ok) * p)
     active = np.ones(len(piL), dtype=bool)
-    log2pi = math.log(2.0 * math.pi)
     for _ in range(35):
         ia = np.flatnonzero(active)
         if ia.size == 0:
             break
-        pi_a = piL[ia][:, None]
-        mL_a = mL[ia][:, None]
-        mR_a = mR[ia][:, None]
-        vL_a = vL[ia][:, None]
-        vR_a = vR[ia][:, None]
-        lpL = np.log(pi_a) - 0.5 * (log2pi + np.log(vL_a) + ((x[None, :] - mL_a) ** 2) / vL_a)
-        lpR = np.log(1.0 - pi_a) - 0.5 * (log2pi + np.log(vR_a) + ((x[None, :] - mR_a) ** 2) / vR_a)
-        mx = np.maximum(lpL, lpR)
-        lse = mx + np.log(np.exp(lpL - mx) + np.exp(lpR - mx))
-        wL = p[None, :] * np.exp(lpL - lse)
-        wR = p[None, :] - wL
-        sL = wL.sum(axis=1)
-        sR = 1.0 - sL
-        good = (sL > 1e-6) & (sR > 1e-6)
-        if not np.all(good):
-            active[ia[~good]] = False
-            if not np.any(good):
-                break
-            ia = ia[good]
-            wL = wL[good]
-            wR = wR[good]
-            sL = sL[good]
-            sR = sR[good]
-        piL_n = np.clip(sL, 1e-3, 1.0 - 1e-3)
-        mL_n = (wL @ x) / sL
-        mR_n = (wR @ x) / sR
-        vL_n = np.maximum((wL * ((x[None, :] - mL_n[:, None]) ** 2)).sum(axis=1) / sL, v_floor)
-        vR_n = np.maximum((wR * ((x[None, :] - mR_n[:, None]) ** 2)).sum(axis=1) / sR, v_floor)
-        move = np.abs(mL_n - mL[ia]) + np.abs(mR_n - mR[ia])
-        piL[ia], mL[ia], mR[ia], vL[ia], vR[ia] = piL_n, mL_n, mR_n, vL_n, vR_n
-        active[ia[move < tol_m]] = False
+        a, b, c, d, e = piL[ia], mL[ia], mR[ia], vL[ia], vR[ia]
+        odds = np.stack((np.log(a / (1.0 - a)) + 0.5 * (np.log(e / d) + c * c / e - b * b / d), b / d - c / e, 0.5 * (1.0 / e - 1.0 / d)), axis=1)
+        wL = p / (1.0 + np.exp(np.minimum(-(odds @ powers), 700.0)))
+        sL, mL_n, vL_n = moments(wL)
+        _, mR_n, vR_n = moments(p - wL)
+        good = (sL > 1e-6) & (1.0 - sL > 1e-6)
+        active[ia[~good | (np.abs(mL_n - b) + np.abs(mR_n - c) < tol_m)]] = False
+        g = ia[good]
+        piL[g], mL[g], mR[g], vL[g], vR[g] = np.clip(sL[good], 1e-3, 1.0 - 1e-3), mL_n[good], mR_n[good], vL_n[good], vR_n[good]
+    mL, mR = mL + tot_x, mR + tot_x
     return [(float(piL[i]), float(mL[i]), float(vL[i]), float(mR[i]), float(vR[i])) for i in range(len(piL))]
 
 
@@ -357,7 +346,7 @@ def _soft_assign_chunk_cpu(
         probs = np.exp(np.maximum(lp, -50.0)).astype(np.float64)
         del lp
         probs /= np.maximum(np.sum(probs, axis=1, keepdims=True), 1e-30)
-        ord_p = np.argsort(-probs, axis=1)
+        ord_p = np.argsort(-probs, axis=1, kind="stable")
         p_sorted = np.take_along_axis(probs, ord_p, axis=1)
         c_sorted = np.take_along_axis(cand, ord_p, axis=1)
         del probs, ord_p
@@ -713,6 +702,8 @@ def build_quantized_manifold(
 
     Z32 = np.asarray(Z, dtype=np.float32)
     N, K = Z32.shape
+    if not np.isfinite(Z32).all():
+        raise FloatingPointError("places of cells are not finite numbers")
     donor_labels = np.asarray(donor_labels, dtype=str)
     donor_names, donor_codes, donor_counts = np.unique(donor_labels, return_inverse=True, return_counts=True)
     donor_codes = donor_codes.astype(np.int32)
@@ -903,6 +894,34 @@ def build_quantized_manifold(
     )
 
 
+class _Pools:
+    """Pools of threads that are open now. While there are any, the linear algebra library stays on one thread; when the last one closes, it has as many as before the first, however fits that
+    run at the same time overlap."""
+    lock, open, limit = threading.Lock(), 0, None
+
+
+@contextmanager
+def worker_pool(n: int):
+    """n threads, in each of which the linear algebra library stays on one thread: threads that start threads are slow, and OpenBLAS can crash if it is called like that (AVX-512)."""
+    with _Pools.lock:
+        if _Pools.open == 0:
+            _Pools.limit = _libraries().limit(limits=1, user_api="blas")
+        _Pools.open += 1
+    try:
+        with ThreadPoolExecutor(max_workers=n) as pool:
+            yield pool
+    finally:
+        with _Pools.lock:
+            _Pools.open -= 1
+            if _Pools.open == 0:
+                _Pools.limit.restore_original_limits()
+
+
+@lru_cache(maxsize=1)
+def _libraries() -> ThreadpoolController:
+    return ThreadpoolController()
+
+
 def _cpu_worker_budget() -> int:
     import os
     try:
@@ -933,7 +952,6 @@ def _streaming_accumulate_cpu(
     leaf_k_eff: np.ndarray | None = None,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
     """RSS-bounded deterministic 16-chunk parallel CPU accumulation (exact thread-count invariance)."""
-    import concurrent.futures
 
     N = Z32.shape[0]
     nw = _cpu_worker_budget()
@@ -958,7 +976,7 @@ def _streaming_accumulate_cpu(
     C2_tot = np.zeros((D, M), dtype=np.float64)
     G_tot = np.zeros((M, M), dtype=np.float64)
     dom_out = np.empty(N, dtype=np.int32)
-    with concurrent.futures.ThreadPoolExecutor(max_workers=nw) as ex:
+    with worker_pool(nw) as ex:
         futs = [ex.submit(_run_chunk, se) for se in chunks]
         for (s, e), ft in zip(chunks, futs):
             Cp, C2p, Gp, dp = ft.result()
@@ -976,7 +994,6 @@ def project_leaf_values_streaming(
     device: str = "auto",
 ) -> np.ndarray:
     """RSS-bounded deterministic 16-chunk parallel CPU (or GPU) soft posterior projection P @ leaf_values."""
-    import concurrent.futures
 
     Z32 = np.asarray(Z, dtype=np.float32)
     V = np.asarray(leaf_values, dtype=np.float64)
@@ -996,7 +1013,7 @@ def project_leaf_values_streaming(
         s, e = se
         return _project_leaf_values_streaming_serial(Z32[s:e], qm, V2, "cpu", z_mean_full, 2048)
 
-    with concurrent.futures.ThreadPoolExecutor(max_workers=nw) as ex:
+    with worker_pool(nw) as ex:
         futs = [ex.submit(_run_proj, se) for se in chunks]
         for (s, e), ft in zip(chunks, futs):
             out[s:e] = ft.result()

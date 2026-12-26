@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 import math
-from concurrent.futures import ThreadPoolExecutor
 
 import numpy as np
 from scipy.spatial.distance import cdist
@@ -17,8 +16,8 @@ from .calibration import (
     exact_permutation_space_info,
 )
 from .gauge import _cauchy_mode_batch
-from .glmm import fit_null_only_batch, smyth_eb_shrink_batch
-from .quantize import _cpu_worker_budget, _resolve_torch_device
+from .glmm import fit_null_only_batch, nuisance_basis, smyth_eb_shrink_batch
+from .quantize import _cpu_worker_budget, _resolve_torch_device, worker_pool
 
 LOG_EFFECT_VAR = 1.0
 TOGETHER = 256
@@ -108,7 +107,7 @@ def shared_noise_power(merges: np.ndarray, stop: np.ndarray, residuals: np.ndarr
         a, b = merges[t - M]
         first[a], first[b] = first[t], first[t] + count[a]
         reach[a] = reach[b] = reach[t] * (1.0 - (stop[t] if t < root else 0.0))
-    node = np.argsort((first + count)[:root])
+    node = np.argsort((first + count)[:root], kind="stable")
     q = residuals[node]
     a = q @ x.T
     left = 1.0 - a * a
@@ -266,8 +265,15 @@ class Communities:
             for u in range(self.n_units)
         ]
         self.unit_ord = np.array(sorted(range(self.n_units), key=lambda u: _sig_u[u]), dtype=np.int64)
+        _sig_s = [
+            (round(float(np.sum(self._C_leaf_ref[d])), 4), tuple(np.sort(np.round(self._C_leaf_ref[d], 5))[::-1].tolist()))
+            for d in range(D)
+        ]
+        _s_ord = np.array(sorted(range(D), key=lambda d: _sig_s[d]), dtype=np.int64)
+        self._sample_rank = np.empty(D, dtype=np.int64)
+        self._sample_rank[_s_ord] = np.arange(D)
         self.dim = float(max((self.n_blk if (self.has_blocks and not self.within_blk) else D) - X0.shape[1] - self.q_dim, 1))
-        inv_x0 = np.einsum("vrp,vr,vrq->vpq", Vt_n, np.where(keep_n, 1.0 / np.maximum(sv_n, 1e-300) ** 2, 0.0), Vt_n)
+        inv_x0 = np.einsum("vrp,vr,vrq->vpq", Vt_n, np.where(keep_n, 1.0 / np.maximum(sv_n, 1e-150) ** 2, 0.0), Vt_n)
         s2 = np.maximum(fit.sigma2_0, 0.0)
         self._sw = sw
 
@@ -303,8 +309,7 @@ class Communities:
             U_full = np.concatenate([self.nuisance, c_unit[None, :, :]], axis=0)
             self._init_dos_completion(r_alt, U_full, sw)
 
-            basis, s0 = np.linalg.svd(X0, full_matrices=False)[:2]
-            basis = basis[:, s0 > 1e-12 * s0[0]]
+            basis, _ = nuisance_basis(X0, rtol=1e-12)
             fold = self.Z_blk.T if (self.has_blocks and not self.within_blk) else (
                 np.eye(D) - self.Z_blk.T @ (self.Z_blk / self.Z_blk.sum(axis=1, keepdims=True)) if self.has_blocks else np.eye(D)
             )
@@ -419,7 +424,7 @@ class Communities:
             if self.has_blocks:
                 inv_ord = np.empty(self.n_units, dtype=np.int64)
                 inv_ord[self.unit_ord] = np.arange(self.n_units)
-                can_ord = np.argsort(inv_ord[self.block])
+                can_ord = np.lexsort((self._sample_rank, inv_ord[self.block]))
             else:
                 can_ord = self.unit_ord
 
@@ -545,7 +550,7 @@ class Communities:
             else:
                 n = len(W_u)
                 width = max(1, CACHED // max(n * self.D, 1))
-                with ThreadPoolExecutor(_cpu_worker_budget()) as pool:
+                with worker_pool(_cpu_worker_budget()) as pool:
                     parts = list(pool.map(lambda k: self._stats_1dof_chunk(slice(k, min(k + width, K_v)), W_u, W2_u=W2_u, peer_picks=peer_picks), range(0, K_v, width)))
                 beta, var = tuple(np.concatenate(p).T for p in zip(*parts))
         fl_k, inf_k, exp_k, df_k = self.floor[:K_v], self.info[:K_v], self.expected[:K_v], self.df[:K_v]
@@ -622,7 +627,7 @@ class Communities:
         if width >= K_v:
             beta_can, cov_can, tr_wh = self._stats_omni_chunk(slice(0, K_v), W_u, W2_u=W2_u, peer_picks=peer_picks)
         else:
-            with ThreadPoolExecutor(_cpu_worker_budget()) as pool:
+            with worker_pool(_cpu_worker_budget()) as pool:
                 parts = list(pool.map(
                     lambda k: self._stats_omni_chunk(slice(k, min(k + width, K_v)), W_u, W2_u=W2_u, peer_picks=peer_picks),
                     range(0, K_v, width),
@@ -696,11 +701,11 @@ def family_wise_p(
     seed: int,
     p_min_att: float = 0.0,
     n_draws: int | None = None,
-) -> tuple[np.ndarray, np.ndarray, int]:
-    """Anytime-valid Wilson-stopped (or fixed n_draws) family-wise p-value over Webb-6 Wild Cluster Bootstrap draws."""
+) -> tuple[np.ndarray, np.ndarray, int, bool]:
+    """Adaptive sequential Wilson-stopped (or fixed n_draws) family-wise p-value over Webb-6 Wild Cluster Bootstrap draws."""
     observed = com.doubt()[0]
     if p_min_att > alpha and n_draws is None:
-        return np.ones(com.M, dtype=np.float64), observed, 0
+        return np.ones(com.M, dtype=np.float64), observed, 0, False
     rng = np.random.default_rng(seed)
     hits, done, stage = np.zeros(com.M), 0, 1
     if n_draws is not None:
@@ -713,7 +718,7 @@ def family_wise_p(
             hits += np.sum(lowest[:, None] <= observed * (1.0 + 1e-9), axis=0)
         done = target
         p = np.maximum((1.0 + hits) / (1.0 + done), p_min_att)
-        return p, observed, done
+        return p, observed, done, False
     want = _initial_batch_size(alpha)
     while True:
         for k in range(0, want, TOGETHER):
@@ -727,10 +732,10 @@ def family_wise_p(
         lo, hi = _wilson_score_interval(p, np.full(com.M, float(done)), float(norm.isf(0.5 * 0.01 * 6.0 / (math.pi * stage) ** 2)))
         crossing = (lo <= alpha) & (hi > alpha)
         if masses[crossing].sum() <= 0.05 * alpha * masses.sum() or math.sqrt(alpha * (1.0 - alpha) / done) <= 0.05 * alpha:
-            return p, observed, done
+            return p, observed, done, False
         want = min(done, 32768 - done)
         if want <= 0:
-            return p, observed, done
+            return p, observed, done, True
         stage += 1
 
 
@@ -765,7 +770,7 @@ def multiresolution_inference(
     if M < 2:
         return {
             "effect": np.zeros(M), "size": np.zeros(M), "p": np.ones(M), "obs_doubt": np.ones(M),
-            "n_draws": 0, "beta_raw": np.zeros(M), "se_raw": np.zeros(M), "lam_sure": 0.0,
+            "n_draws": 0, "n_draws_capped": False, "beta_raw": np.zeros(M), "se_raw": np.zeros(M), "lam_sure": 0.0,
             "p_min_attainable": p_min_att, "b_orbit": b_orbit,
         }
     if q_dim == 1:
@@ -773,7 +778,7 @@ def multiresolution_inference(
         if span <= 0.0:
             return {
                 "effect": np.zeros(M), "size": np.zeros(M), "p": np.ones(M), "obs_doubt": np.ones(M),
-                "n_draws": 0, "beta_raw": np.zeros(M), "se_raw": np.zeros(M), "lam_sure": 0.0,
+                "n_draws": 0, "n_draws_capped": False, "beta_raw": np.zeros(M), "se_raw": np.zeros(M), "lam_sure": 0.0,
                 "p_min_attainable": p_min_att, "b_orbit": b_orbit,
             }
         Xt_s = Xt / span
@@ -783,15 +788,16 @@ def multiresolution_inference(
 
     com = Communities(qm, X0, Xt_s, log_offset, v_tilde, eigvals_L, eigvecs_L, tau_comp=tau_comp, strata=strata, sample_blocks=sample_blocks, device=device)
     effect, size = com.rank()
-    p, obs_doubt, n_used = family_wise_p(com, np.asarray(qm.leaf_masses, dtype=np.float64), alpha, seed, p_min_att=p_min_att, n_draws=n_draws)
-    beta_raw = (com.beta_obs[:M] / span) if q_dim == 1 else effect
-    se_raw = (np.sqrt(com.var_obs[:M]) / span) if q_dim == 1 else np.zeros(M)
+    p, obs_doubt, n_used, capped = family_wise_p(com, np.asarray(qm.leaf_masses, dtype=np.float64), alpha, seed, p_min_att=p_min_att, n_draws=n_draws)
+    beta_raw = (com.beta_obs[:M] / span) if q_dim == 1 else np.zeros(M, dtype=np.float64)
+    se_raw = (np.sqrt(com.var_obs[:M]) / span) if q_dim == 1 else np.zeros(M, dtype=np.float64)
     return {
         "effect": effect / span,
         "size": size / span,
         "p": p,
         "obs_doubt": obs_doubt,
         "n_draws": n_used,
+        "n_draws_capped": bool(capped),
         "beta_raw": beta_raw,
         "se_raw": se_raw,
         "lam_sure": com.lam_sure,

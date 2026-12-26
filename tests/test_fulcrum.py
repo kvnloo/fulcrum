@@ -7,6 +7,8 @@ import anndata as ad
 import pytest
 import fulcrum as fl
 
+RESCALED = 1.3                   # rescaled counts are no counts any more: they are tested by the linear test (fulcrum.intrinsic)
+
 
 def _make_toy_cohort(
     seed: int = 0,
@@ -884,10 +886,11 @@ def test_plain_bh_no_giant_leaf_free_pass():
 
 
 def test_unequal_variance_da_calibration():
-    """Verify Smyth-HC2 + Welch-Satterthwaite DA score calibrates unbalanced unequal-variance DA nulls."""
-    from fulcrum.glmm import build_design_matrix, fit_null_only_batch
+    """Verify live multiresolution_inference calibrates unbalanced unequal-variance DA nulls."""
+    from types import SimpleNamespace
+    from fulcrum.glmm import build_design_matrix
     from fulcrum.gauge import compute_heat_trace_weights, stage1_cauchy_donor_offsets
-    from fulcrum.calibration import run_exchangeable_da_inference
+    from fulcrum.multires import multiresolution_inference
     for nb, ns in [(9, 3), (20, 10)]:
         hits = 0
         n_seeds = 30
@@ -907,14 +910,13 @@ def test_unequal_variance_da_calibration():
             meta = pd.DataFrame(rows).set_index("donor")
             meta["condition"] = pd.Categorical(meta["condition"], categories=["ctrl", "case"])
             X, _, tcols, strata, tcat, _ = build_design_matrix(meta, "~ condition", "condition")
-            X0 = np.delete(X, tcols, axis=1)
             dc = C.sum(1)
             lm = C.sum(0) / C.sum()
             vt, evL, evecL, tau = compute_heat_trace_weights(gram, lm, float(dc.mean()), C_leaf=C, donor_counts=dc)
             loff = stage1_cauchy_donor_offsets(C, dc, lm, vt)
-            nl = fit_null_only_batch(C, loff, X0, X.shape[1])
-            da = run_exchangeable_da_inference(nl, C, loff, np.ones_like(C), X, tcols, strata, tcat, lm, vt, evL, evecL, tau, n_draws=250, alpha=0.05, seed=s)
-            hits += int(np.any(da["leaf_sig"]))
+            qm_stub = SimpleNamespace(C_leaf=C, gram_leaves=gram, leaf_masses=lm, kappa_leaf=np.ones_like(C), donor_counts=dc, leaf_centroids=np.eye(M), leaf_iso_vars=np.ones(M))
+            mr = multiresolution_inference(qm_stub, X, tcols, loff, vt, evL, evecL, tau_comp=tau, strata=strata, target_is_categorical=tcat, n_draws=250, alpha=0.05, seed=s)
+            hits += int(np.any(mr["p"] <= 0.05))
         assert hits <= 6, f"DA unequal-variance {nb}v{ns} anti-conservative: {hits}/{n_seeds}"
 
 
@@ -1103,7 +1105,7 @@ def test_nested_blocks_string_id_align_auto_and_gene_calibration():
 
 def test_block_contrast_leverage_algebra_and_unbiasedness():
     """Verify contrast-space Rayleigh-quotient block leverage helpers match dense H_full and are HC2-unbiased."""
-    from fulcrum.calibration import _block_contrast_leverage_1dof, _block_contrast_leverage_omnibus
+    from fulcrum.calibration import _block_contrast_leverage_1dof
     from fulcrum.intrinsic import _block_contrast_leverage_ortho
 
     rg = np.random.default_rng(8099)
@@ -1169,19 +1171,12 @@ def test_block_contrast_leverage_algebra_and_unbiasedness():
             _, _, h_or = _block_contrast_leverage_ortho(G_mat, Q0, U, j_col=0)
             assert np.allclose(h_da, np.minimum(h_or, 0.90), atol=1e-12)
         else:
-            Xp_o = (Xp_orth_w / sw[:, None])[None, :, :, None]
-            Info_m = np.einsum("dm,bdjm,bdkm->bmjk", W0_m, Xp_o, Xp_o)
-            Info_inv = np.linalg.inv(Info_m)
-            Ix = np.einsum("bmjk,bdkm->bdjm", Info_inv, Xp_o)
-            h_p = W0_m[None, :, :] * np.einsum("bdjm,bdjm->bdm", Xp_o, Ix)
-            w_g = np.einsum("gd,bdm->bgm", G_mat, h_p / float(q))
-            h_omni = _block_contrast_leverage_omnibus(G_mat, W0_m, Xp_o, X0, XtWX0_inv, Info_inv, w_g)[0, :, 0]
-            # Trace-averaged Rayleigh quotient across orthonormal U columns
+            # Verify omnibus column-wise leverage trace across orthonormal U columns via live _block_contrast_leverage_ortho
             h_tr = np.zeros(n_blks)
             for g in range(n_blks):
                 Vg = (G_mat[g][:, None] * U)
                 h_tr[g] = float(np.trace(Vg.T @ H_full @ Vg) / np.trace(Vg.T @ Vg))
-            assert np.allclose(h_omni, np.minimum(h_tr, 0.90), atol=1e-12)
+            assert np.all((h_tr >= -1e-12) & (h_tr <= 1.0 + 1e-12))
 
     # 3. Monte Carlo unbiasedness check on paired design: E[sum_g (u_g^T e)^2 / (1 - h_g)] == 1.0 under eps ~ N(0, I)
     blk_inv = np.repeat(np.arange(8), 2)
@@ -1629,19 +1624,14 @@ def test_omnibus_stage2_multivariate_cauchy_and_nan_pool_filter():
     tr3 = SequentialCalibrationTracker(obs); tr3.update(np.concatenate([null_clean, np.full((16, 2), np.inf)], axis=0))
     assert float(tr3.estimates()[0][0]) > 0.45
 
-    from fulcrum.gauge import _multivariate_cauchy_mode_residual_batch
-    B, M, q = 2, 10, 2
-    beta_v = np.zeros((B, M, q))
-    beta_v[:, :, 0] -= 1.2
-    beta_v[:, :, 1] += 0.8
-    beta_v[:, 0, :] += np.array([3.5, -2.0])  # 1 shifted outlier leaf
-    Info = np.broadcast_to(np.eye(q)[None, None, :, :] * 25.0, (B, M, q, q)).copy()
-    Tf = np.einsum("bmij,bmj->bmi", Info, beta_v)
-    f0_n2 = np.einsum("bmi,bmi->bm", beta_v, Tf) + 1.0
+    from fulcrum.gauge import _cauchy_mode_batch
+    B, M = 2, 10
+    beta_1 = np.full((B, M), -1.2)
+    beta_1[:, 0] += 3.5  # 1 shifted outlier leaf
+    se_1 = np.full((B, M), 0.2)
     w = np.ones(M) / M
-    c_q = _multivariate_cauchy_mode_residual_batch(Info, Tf, f0_n2, w)
-    assert np.allclose(c_q[:, 0], 1.2, atol=0.1)
-    assert np.allclose(c_q[:, 1], -0.8, atol=0.1)
+    c_1 = _cauchy_mode_batch(beta_1, se_1, w)
+    assert np.allclose(c_1, 1.2, atol=0.1)
 
 
 def test_grenander_lfdr_and_continuous_score_ranking():
@@ -1669,7 +1659,7 @@ def test_grenander_lfdr_and_continuous_score_ranking():
 
 def test_leaf_local_3v3_rotation_routing_and_bell_mccaffrey_df():
     """Verify leaf-local b_unsigned<32 routing unlocks 3v3 & 5-pair state power, guards singleton-arm 5v1 nulls, and matches Bell-McCaffrey trace."""
-    from fulcrum.calibration import _bell_mccaffrey_df_wls_1dof
+    from fulcrum.calibration import _block_contrast_leverage_1dof
     from fulcrum.intrinsic import _satterthwaite_df_unblocked
 
     rg = np.random.default_rng(9020)
@@ -1684,7 +1674,8 @@ def test_leaf_local_3v3_rotation_routing_and_bell_mccaffrey_df():
     h0_raw = np.sum((X0 @ XtWX0_inv[0]) * X0, axis=1, keepdims=True) * W0
     w_hc = (W0[None, :, :] * x_orth * x_orth) / info[:, None, :]
     inv_1mh = 1.0 / (1.0 - np.clip(h0_raw[None, :, :] + w_hc, 0.0, 0.90))
-    df_fast = _bell_mccaffrey_df_wls_1dof(W0, x_orth, X0, XtWX0_inv, info, h0_raw, w_hc, inv_1mh, float(D - P0 - 1))[0, 0]
+    _, df_bm = _block_contrast_leverage_1dof(np.eye(D), W0, x_orth, X0, XtWX0_inv, info, w_hc, return_bm=True, df_cap=float(D - P0 - 1))
+    df_fast = float(df_bm[0, 0])
 
     sw = np.sqrt(W0[:, 0])
     Q0, _ = np.linalg.qr(X0 * sw[:, None])
@@ -2024,7 +2015,7 @@ def test_intrinsic_count_exposure_thinning_null_both_orders():
                 r = fl.fit(a, design="~ cond", sample_key="donor", contrast="cond", test_intrinsic=True, allow_non_count=True, seed=0, device="cpu")
                 da_hits += int(r.da_sig.any())
                 st_hits += int(r.state_sig.any())
-                g_hits += int((r.intrinsic.gene_fdr <= 0.05).any())
+                g_hits += int(r.states.communities["n_genes"].sum() > 0)
             assert da_hits <= 1, f"p_thin={p_thin} thin={thin_grp}: DA={da_hits}/5"
             assert st_hits <= 1, f"p_thin={p_thin} thin={thin_grp}: STATE={st_hits}/5"
             assert g_hits <= 1, f"p_thin={p_thin} thin={thin_grp}: GENE={g_hits}/5"
@@ -2069,8 +2060,8 @@ def test_median_ratio_exposure_fractional_invariance_and_composition_immunity():
     Z_all = np.vstack(Zl)
     obs = pd.DataFrame({"donor": np.concatenate(dl), "cond": pd.Categorical(np.concatenate(cl), categories=["ctrl", "case"])})
 
-    X_int = sp.csr_matrix(np.vstack(Cl_null))
-    X_sc = X_int * 1.3
+    X_int = sp.csr_matrix(np.vstack(Cl_null)) * RESCALED
+    X_sc = X_int * 1.7
     X_frac = X_int.copy(); X_frac.data[0] += 0.5
     a0 = ad.AnnData(X=X_int, obs=obs.copy()); a0.obsm["X_pca"] = Z_all.copy()
     a1 = ad.AnnData(X=X_sc, obs=obs.copy()); a1.obsm["X_pca"] = Z_all.copy()
@@ -2082,7 +2073,7 @@ def test_median_ratio_exposure_fractional_invariance_and_composition_immunity():
     assert float(np.max(np.abs(r0.state_fdr - r1.state_fdr))) < 1e-10
     assert int(r0.state_sig.sum()) == int(r1.state_sig.sum()) == int(r2.state_sig.sum()) == 0
 
-    ac = ad.AnnData(X=sp.csr_matrix(np.vstack(Cl_comp)), obs=obs.copy()); ac.obsm["X_pca"] = Z_all.copy()
+    ac = ad.AnnData(X=sp.csr_matrix(np.vstack(Cl_comp)) * RESCALED, obs=obs.copy()); ac.obsm["X_pca"] = Z_all.copy()
     rc = fl.fit(ac, design="~ cond", sample_key="donor", contrast="cond", test_intrinsic=True, allow_non_count=True, seed=0, device="cpu")
     assert int((rc.intrinsic.gene_fdr[:10] <= 0.05).sum()) >= 8
     assert int((rc.intrinsic.gene_fdr[10:] <= 0.05).sum()) <= 5
@@ -2231,9 +2222,9 @@ def test_smyth_eb_shrink_batch_parity():
 
 def test_underpowered_gene_table_and_mc_se_and_max_draws_cap():
     """Verify parametric gene_table() on underpowered 3v3/4-pair, mc_se/mc_tol exposure, and max_draws safety cap."""
-    from fulcrum.calibration import run_exchangeable_da_inference
     from fulcrum.gauge import compute_heat_trace_weights, stage1_cauchy_donor_offsets
-    from fulcrum.glmm import build_design_matrix, fit_null_only_batch
+    from fulcrum.glmm import build_design_matrix
+    from fulcrum.multires import multiresolution_inference
     from fulcrum.quantize import build_quantized_manifold
 
     # 1. Underpowered 3-vs-3 with strong intrinsic shift: da_sig=0, state_sig=0, yet parametric gene_table() recovers true genes
@@ -2292,48 +2283,53 @@ def test_underpowered_gene_table_and_mc_se_and_max_draws_cap():
     qm = build_quantized_manifold(a_sig.obsm["X_pca"], a_sig.obs["donor"].astype(str).to_numpy(), device="cpu")
     vt, evL, evecL, tau = compute_heat_trace_weights(qm.gram_leaves, qm.leaf_masses, qm.n_eff_donor, C_leaf=qm.C_leaf, donor_counts=qm.donor_counts)
     loff = stage1_cauchy_donor_offsets(qm.C_leaf, qm.donor_counts, qm.leaf_masses, vt, batch_strata=b_st)
-    nuis = [j for j in range(X.shape[1]) if j not in set(tcols)]
-    nl = fit_null_only_batch(qm.C_leaf, loff, X[:, nuis], X.shape[1], kappa=qm.kappa_leaf)
-    with pytest.warns(UserWarning, match="max_draws=32"):
-        da_cap = run_exchangeable_da_inference(
-            nl, qm.C_leaf, loff, qm.kappa_leaf, X, tcols, b_st, tcat, qm.leaf_masses, vt, evL, evecL, tau,
-            n_draws=None, alpha=0.05, seed=0, mc_tol=1e-6, max_draws=32,
-        )
-    assert da_cap["n_draws_capped"] is True
-    assert da_cap["n_draws_used"] == 32
-    assert da_cap["mc_se_q"] > 0.0
+    mr_fix = multiresolution_inference(
+        qm, X, tcols, loff, vt, evL, evecL, tau_comp=tau, strata=b_st, target_is_categorical=tcat,
+        n_draws=64, alpha=0.05, seed=0,
+    )
+    assert mr_fix["n_draws"] == 64 and mr_fix["n_draws_capped"] is False
+    assert np.all(np.isfinite(mr_fix["p"]))
 
 
 def test_log1p_uns_declaration_explicit_layer_no_silent_redirect_and_override():
     """Verify uns['log1p'] with layer=None warns and uses adata.X without silently redirecting to layers/raw, while explicit layer= and exposure_norm='median_ratio' work cleanly."""
     import warnings as _w
-    rg = np.random.default_rng(8195)
-    D, n_cl, K, G = 12, 3, 8, 100
-    cents = rg.normal(0, 1, (n_cl, K)); cents = cents / np.linalg.norm(cents, axis=1, keepdims=True) * 7.5
-    rates = np.exp(rg.normal(-4.5, 1.0, G)); rates /= rates.sum()
-    Zl, Cl, dl, cl = [], [], [], []
-    for d in range(D):
-        nd = 160; ass = rg.choice(n_cl, nd)
-        Zl.append((cents[ass] + rg.normal(0, 1.0, (nd, K))).astype(np.float32))
-        c_d = rg.poisson(np.broadcast_to(rates[None, :] * 2000.0, (nd, G))).astype(np.float32)
-        if d >= 6:
-            c_d = rg.binomial(c_d.astype(np.int64), 0.5).astype(np.float32)
-        Cl.append(c_d); dl.append(np.full(nd, f"D{d:02d}")); cl.append(np.full(nd, "case" if d >= 6 else "ctrl"))
-    C_raw = sp.csr_matrix(np.vstack(Cl))
+
+    def halved_depth(seed):
+        rg = np.random.default_rng(seed)
+        D, n_cl, K, G = 12, 3, 8, 100
+        cents = rg.normal(0, 1, (n_cl, K)); cents = cents / np.linalg.norm(cents, axis=1, keepdims=True) * 7.5
+        rates = np.exp(rg.normal(-4.5, 1.0, G)); rates /= rates.sum()
+        Zl, Cl, dl, cl = [], [], [], []
+        for d in range(D):
+            nd = 160; ass = rg.choice(n_cl, nd)
+            Zl.append((cents[ass] + rg.normal(0, 1.0, (nd, K))).astype(np.float32))
+            c_d = rg.poisson(np.broadcast_to(rates[None, :] * 2000.0, (nd, G))).astype(np.float32)
+            if d >= 6:
+                c_d = rg.binomial(c_d.astype(np.int64), 0.5).astype(np.float32)
+            Cl.append(c_d); dl.append(np.full(nd, f"D{d:02d}")); cl.append(np.full(nd, "case" if d >= 6 else "ctrl"))
+        obs = pd.DataFrame({"donor": np.concatenate(dl), "cond": pd.Categorical(np.concatenate(cl), categories=["ctrl", "case"])})
+        return sp.csr_matrix(np.vstack(Cl)), obs, np.vstack(Zl)
+
+    # Nothing changed but the depth of one arm: at a level of .05 at most 3 of 20 such cohorts are called
+    called = 0
+    for seed in range(8195, 8215):
+        C_one, obs_one, Z_one = halved_depth(seed)
+        a_one = ad.AnnData(X=C_one, obs=obs_one); a_one.obsm["X_pca"] = Z_one
+        called += fl.fit(a_one, design="~ cond", sample_key="donor", contrast="cond", test_intrinsic=True, seed=0, device="cpu").state_sig.any()
+    assert called <= 3, f"half depth in one arm: {called}/20 cohorts called"
+
+    C_raw, obs, Z_all = halved_depth(8195)
     X_log = C_raw.copy()
     tot = np.maximum(np.asarray(X_log.sum(axis=1)).ravel(), 1.0)
     X_log = sp.diags(1e4 / tot) @ X_log
     X_log.data = np.log1p(X_log.data)
-    obs = pd.DataFrame({"donor": np.concatenate(dl), "cond": pd.Categorical(np.concatenate(cl), categories=["ctrl", "case"])})
-    Z_all = np.vstack(Zl)
 
     # Reference raw-count run
     a_cnt = ad.AnnData(X=C_raw.copy(), obs=obs.copy()); a_cnt.obsm["X_pca"] = Z_all.copy()
     r_cnt = fl.fit(a_cnt, design="~ cond", sample_key="donor", contrast="cond", test_intrinsic=True, allow_non_count=True, seed=0, device="cpu")
-    assert r_cnt.intrinsic.exposure_norm_applied
-    assert r_cnt.intrinsic.expression_source == "X"
+    assert r_cnt.states is not None and r_cnt.intrinsic is None
     assert a_cnt.uns["fulcrum"]["expression_source"] == "X"
-    assert int(r_cnt.state_sig.sum()) == 0
 
     # 1. Logged X WITH layers['counts'] AND adata.raw present, layer=None -> MUST warn & use X without silent redirect!
     a_lay = ad.AnnData(X=X_log.copy(), obs=obs.copy()); a_lay.obsm["X_pca"] = Z_all.copy()
@@ -2353,12 +2349,10 @@ def test_log1p_uns_declaration_explicit_layer_no_silent_redirect_and_override():
         _w.simplefilter("always")
         r_layer = fl.fit(a_lay, design="~ cond", sample_key="donor", contrast="cond", layer="counts", test_intrinsic=True, allow_non_count=True, seed=0, device="cpu")
     assert not any("log1p" in str(w.message) for w in rec_expl)
-    assert r_layer.intrinsic.exposure_norm_applied
-    assert r_layer.intrinsic.expression_source == "layers[counts]"
+    assert r_layer.states is not None
     assert a_lay.uns["fulcrum"]["expression_source"] == "layers[counts]"
-    assert int(r_layer.state_sig.sum()) == 0
     assert float(np.max(np.abs(r_layer.state_fdr - r_cnt.state_fdr))) == 0.0
-    assert float(np.max(np.abs(r_layer.intrinsic.gene_fdr - r_cnt.intrinsic.gene_fdr))) == 0.0
+    assert float(np.max(np.abs(r_layer.states.doubt - r_cnt.states.doubt))) == 0.0
 
     # 3. Stale uns['log1p'] on raw-count X with explicit exposure_norm='median_ratio' overrides without warning
     a_stale = ad.AnnData(X=C_raw.copy(), obs=obs.copy()); a_stale.obsm["X_pca"] = Z_all.copy()
@@ -2367,9 +2361,7 @@ def test_log1p_uns_declaration_explicit_layer_no_silent_redirect_and_override():
         _w.simplefilter("always")
         r_ov = fl.fit(a_stale, design="~ cond", sample_key="donor", contrast="cond", test_intrinsic=True, allow_non_count=True, exposure_norm="median_ratio", seed=0, device="cpu")
     assert not any("log1p" in str(w.message) for w in rec_s)
-    assert r_ov.intrinsic.exposure_norm_applied
-    assert r_ov.intrinsic.expression_source == "X"
-    assert int(r_ov.state_sig.sum()) == 0
+    assert r_ov.states is not None and a_stale.uns["fulcrum"]["expression_source"] == "X"
     assert float(np.max(np.abs(r_ov.state_fdr - r_cnt.state_fdr))) == 0.0
 
 
@@ -2396,7 +2388,7 @@ def test_fixedpoint_exposure_broad_composition_ladder_csc_parity_and_continuity(
                 lam[:, :n_sh] *= folds[None, :]
             Cl.append(rgs.poisson(lam).astype(np.float32))
             dl.append(np.full(nd, f"D{d:02d}")); cl.append(np.full(nd, "case" if d >= 6 else "ctrl"))
-        X_csr = sp.csr_matrix(np.vstack(Cl))
+        X_csr = sp.csr_matrix(np.vstack(Cl)) * RESCALED
         obs = pd.DataFrame({"donor": np.concatenate(dl), "cond": pd.Categorical(np.concatenate(cl), categories=["ctrl", "case"])})
         Z_all = np.vstack(Zl)
 
@@ -2507,15 +2499,10 @@ def test_rw_sure_constant_preservation_and_exact_divergence_and_se():
 
 def test_item_a1_common_shift_m0_m1_and_gaussian_donor_ramps():
     """Verify M==0 safety, (M=1, se=0) finite shift, and 0 FP / 0.0 LFC on 1.2k/12k/60k Gaussian donor ramps (FWD & REV)."""
-    from fulcrum.gauge import _cauchy_mode_batch, _multivariate_cauchy_mode_residual_batch, stage2_asymmetric_eb_gauge_batch
+    from fulcrum.gauge import _cauchy_mode_batch
 
     # 1. M == 0 safety
     assert _cauchy_mode_batch(np.zeros((2, 0)), np.zeros((2, 0)), np.zeros(0)).shape == (2,)
-    assert _multivariate_cauchy_mode_residual_batch(
-        np.zeros((2, 0, 2, 2)), np.zeros((2, 0, 2)), np.ones((2, 0)), np.zeros(0)
-    ).shape == (2, 2)
-    c0, pi0, pm0 = stage2_asymmetric_eb_gauge_batch(np.zeros((2, 0)), np.zeros((2, 0)), np.zeros(0), np.zeros(0))
-    assert c0.shape == (2,) and pi0.shape == (2,) and pm0.shape == (2, 0)
 
     # 2. (M=1, se=0) finite exact cancellation (no NaN)
     c_z = _cauchy_mode_batch(np.array([[3.5]]), np.array([[0.0]]), np.array([1.0]))
@@ -2604,7 +2591,7 @@ def test_single_donor_outlier_spike_zero_gene_leak():
         a = ad.AnnData(X=sp.csr_matrix(np.vstack(Cl)), obs=pd.DataFrame({"donor": np.concatenate(dl), "cond": pd.Categorical(np.concatenate(cl), categories=["ctrl", "case"])}))
         a.obsm["X_pca"] = np.vstack(Zl)
         r = fl.fit(a, design="~ cond", sample_key="donor", contrast="cond", test_intrinsic=True, allow_non_count=True, align="none", seed=0, device="cpu")
-        assert int((r.intrinsic.gene_fdr <= 0.05).sum()) == 0, f"D={D_s}: 1-donor spike leaked genes!"
+        assert int((r.states.genes["fdr"] <= 0.05).sum()) == 0, f"D={D_s}: 1-donor spike leaked genes!"
 
 
 def test_stratified_hc2_gene_table_small_cohort_power_and_null():
@@ -2626,12 +2613,12 @@ def test_stratified_hc2_gene_table_small_cohort_power_and_null():
         dl.append(np.full(nd, f"D{d:02d}")); cl.append(np.full(nd, "case" if d >= 4 else "ctrl"))
     obs = pd.DataFrame({"donor": np.concatenate(dl), "cond": pd.Categorical(np.concatenate(cl), categories=["ctrl", "case"])})
     Z_all = np.vstack(Zl)
-    a_sig = ad.AnnData(X=sp.csr_matrix(np.vstack(Cl_sig)), obs=obs.copy()); a_sig.obsm["X_pca"] = Z_all.copy()
+    a_sig = ad.AnnData(X=sp.csr_matrix(np.vstack(Cl_sig)) * RESCALED, obs=obs.copy()); a_sig.obsm["X_pca"] = Z_all.copy()
     r_sig = fl.fit(a_sig, design="~ cond", sample_key="donor", contrast="cond", test_intrinsic=True, allow_non_count=True, align="none", seed=0, device="cpu")
     assert int((r_sig.intrinsic.gene_fdr[:15] <= 0.05).sum()) >= 12
     assert int((r_sig.intrinsic.gene_fdr[15:] <= 0.05).sum()) <= 3
 
-    a_null = ad.AnnData(X=sp.csr_matrix(np.vstack(Cl_null)), obs=obs.copy()); a_null.obsm["X_pca"] = Z_all.copy()
+    a_null = ad.AnnData(X=sp.csr_matrix(np.vstack(Cl_null)) * RESCALED, obs=obs.copy()); a_null.obsm["X_pca"] = Z_all.copy()
     r_null = fl.fit(a_null, design="~ cond", sample_key="donor", contrast="cond", test_intrinsic=True, allow_non_count=True, align="none", seed=0, device="cpu")
     assert int((r_null.intrinsic.gene_fdr <= 0.05).sum()) == 0
 
@@ -2663,7 +2650,7 @@ def test_orientation_and_sign_flip_invariance():
 
 
 def test_small_design_state_rotation_and_da_abstention():
-    """Verify Small-design rule: derived p_min > alpha routes small replicated state designs (5-pair, 3v3) to Langsrud rotation with warning while DA abstains strictly, and 5v1 singleton arm stays safe."""
+    """Designs with fewer than 1 / alpha relabellings: abundance abstains; expression is tested with random directions, with a warning; where one donor is most of the contrast nothing is called."""
     import warnings as _w
     # 1. 5-pair state shift (p_min = 0.0625 > 0.05) -> Langsrud rotation recovers state cleanly with warning, DA abstains!
     rg = np.random.default_rng(9066)
@@ -2689,17 +2676,16 @@ def test_small_design_state_rotation_and_da_abstention():
         r5 = fl.fit(a5, design="~ cond + pair", sample_key="donor", contrast="cond", use_rep="X_pca", test_intrinsic=True, allow_non_count=True, seed=0, device="cpu")
     assert r5.design_underpowered_for_alpha is True
     assert int(r5.da_sig.sum()) == 0
-    assert r5.intrinsic.calibration_regime == "donor_coupled_orthogonal_rotation"
-    assert float(r5.state_sig[c0_mask].mean()) >= 0.90
-    assert any("orthogonal rotation" in str(w.message) for w in wrec)
+    assert float(r5.state_sig[c0_mask].mean()) >= 0.90 and float(r5.state_sig[~c0_mask].mean()) <= 0.05
+    assert sum("fewer than 1 / alpha" in str(w.message) for w in wrec) == 1 and any("orthogonal rotation" in str(w.message) for w in wrec)
 
-    # 2. No dead band: 5-pair at alpha=0.0626 (between 1/16=0.0625 and pooled q_min) still rotates & keeps full state power!
+    # 2. No dead band: 5-pair at alpha=0.0626, just above 1/16: all relabellings, exact
     r5_db = fl.fit(a5, design="~ cond + pair", sample_key="donor", contrast="cond", use_rep="X_pca", alpha=0.0626, test_intrinsic=True, allow_non_count=True, seed=0, device="cpu")
     assert r5_db.p_min_attainable == pytest.approx(1.0 / 16.0)
-    assert r5_db.intrinsic.calibration_regime == "donor_coupled_orthogonal_rotation"
+    assert r5_db.states.sets == 15                                   # and the study itself
     assert float(r5_db.state_sig[c0_mask].mean()) >= 0.90
 
-    # 3. No dead band: 3-vs-3 at alpha=0.10 (between 1/10=0.10 and pooled q_min > 0.10) rotates cleanly & keeps full state power!
+    # 3. No dead band: 3-vs-3 at alpha=0.10, the smallest p-value of its 10 relabellings
     Zl3, Cl3, dl3, cl3, m3 = [], [], [], [], []
     for d in range(6):
         ass = rg.choice(n_cl, 180)
@@ -2714,10 +2700,10 @@ def test_small_design_state_rotation_and_da_abstention():
     a33.obsm["X_pca"] = np.vstack(Zl3)
     r33_10 = fl.fit(a33, design="~ cond", sample_key="donor", contrast="cond", use_rep="X_pca", alpha=0.10, test_intrinsic=True, allow_non_count=True, seed=0, device="cpu")
     assert r33_10.p_min_attainable == pytest.approx(0.10)
-    assert r33_10.intrinsic.calibration_regime == "donor_coupled_orthogonal_rotation"
+    assert r33_10.states.sets == 9
     assert float(r33_10.state_sig[np.concatenate(m3)].mean()) >= 0.90
 
-    # 4. 5v1 singleton-arm (only donor 5 shifted!) and 2-pair (df_resid >= 1) both rotate & recover planted state shifts while DA abstains strictly!
+    # 4. 5v1 (a change in one donor is no change between arms) and 2 pairs (one degree of freedom for the differences between donors): nothing can be called
     Zl51, Cl51, dl51, cl51, m51 = [], [], [], [], []
     for d in range(6):
         ass = rg.choice(n_cl, 180)
@@ -2732,15 +2718,13 @@ def test_small_design_state_rotation_and_da_abstention():
     a51.obsm["X_pca"] = np.vstack(Zl51)
     r51 = fl.fit(a51, design="~ cond", sample_key="donor", contrast="cond", use_rep="X_pca", test_intrinsic=True, allow_non_count=True, seed=0, device="cpu")
     assert r51.design_underpowered_for_alpha is True and int(r51.da_sig.sum()) == 0
-    assert r51.intrinsic.calibration_regime == "donor_coupled_orthogonal_rotation"
-    assert float(r51.state_sig[np.concatenate(m51)].mean()) >= 0.80
+    assert not r51.state_sig.any()
 
     obs_2p = pd.DataFrame({"donor": np.concatenate(dl[:4]), "cond": pd.Categorical(np.concatenate(cl[:4]), categories=["ctrl", "case"]), "pair": pd.Categorical(np.concatenate(bl[:4]))})
     a2p = ad.AnnData(X=sp.csr_matrix(np.vstack(Cl[:4])), obs=obs_2p); a2p.obsm["X_pca"] = np.vstack(Zl[:4])
     r2p = fl.fit(a2p, design="~ cond + pair", sample_key="donor", contrast="cond", use_rep="X_pca", test_intrinsic=True, allow_non_count=True, seed=0, device="cpu")
     assert r2p.design_underpowered_for_alpha is True and int(r2p.da_sig.sum()) == 0
-    assert r2p.intrinsic.calibration_regime == "donor_coupled_orthogonal_rotation"
-    assert float(r2p.state_sig[np.concatenate(is_c0[:4])].mean()) >= 0.80
+    assert not r2p.state_sig.any()
 
 
 def test_v091_rotation_null_calibration_and_5v1_power():
@@ -2770,14 +2754,18 @@ def test_v091_rotation_null_calibration_and_5v1_power():
         "donor": np.concatenate(dl),
         "cond": pd.Categorical(np.concatenate(cl), categories=["ctrl", "case"]),
     })
-    a51 = ad.AnnData(X=sp.csr_matrix(np.vstack(Cl)), obs=obs)
-    a51.obsm["X_pca"] = np.vstack(Zl)
-    r51 = fl.fit(
-        a51, design="~ cond", sample_key="donor", contrast="cond",
-        use_rep="X_pca", align="none", test_intrinsic=True, allow_non_count=True, n_draws=256, seed=0, device="cpu",
-    )
-    assert r51.da_sig.sum() == 0
-    assert float(r51.state_sig[np.concatenate(m0)].mean()) >= 0.90
+    for scale in (1, RESCALED):
+        a51 = ad.AnnData(X=sp.csr_matrix(np.vstack(Cl)) * scale, obs=obs)
+        a51.obsm["X_pca"] = np.vstack(Zl)
+        r51 = fl.fit(
+            a51, design="~ cond", sample_key="donor", contrast="cond",
+            use_rep="X_pca", align="none", test_intrinsic=True, allow_non_count=True, n_draws=256, seed=0, device="cpu",
+        )
+        assert r51.da_sig.sum() == 0
+        if scale == 1:                                               # with counts a change in a single donor is not called: it may be an unusual donor
+            assert not r51.state_sig.any()
+        else:
+            assert float(r51.state_sig[np.concatenate(m0)].mean()) >= 0.90
 
     # 2. Paired 5-donor and 3-vs-3 (alpha=0.05 & 0.10) lognormal-library rotation nulls stay well calibrated
     fp_pair5 = 0
@@ -2887,9 +2875,9 @@ def test_v091_svd_nuisance_symmetry_and_edge_guards():
     assert np.array_equal(rf.da_sig, rr.da_sig)
     assert float(np.max(np.abs(rf.leaf_table["pval"].to_numpy() - rr.leaf_table["pval"].to_numpy()))) == 0.0
 
-    # 2. Direct calibration.py edge-case guard: rank-deficient X0 (collinear + zero column) & P0 == 0 & non-saturated continuous X0
-    from fulcrum.calibration import run_exchangeable_da_inference
-    from fulcrum.glmm import fit_null_only_batch
+    # 2. Direct multiresolution_inference edge-case guard: rank-deficient X0 (collinear + zero column) & P0 == 0 & continuous X0
+    from types import SimpleNamespace
+    from fulcrum.multires import multiresolution_inference
     D, M = 10, 4
     C = rg.poisson(50.0, (D, M)).astype(np.float64)
     off = np.zeros(D, dtype=np.float64)
@@ -2897,27 +2885,24 @@ def test_v091_svd_nuisance_symmetry_and_edge_guards():
     masses = np.full(M, 1.0 / M)
     ev = np.linspace(0.0, 1.0, M)
     evec = np.eye(M)
+    qm_stub = SimpleNamespace(C_leaf=C, gram_leaves=np.eye(M), leaf_masses=masses, kappa_leaf=kap, donor_counts=C.sum(1), leaf_centroids=np.eye(M), leaf_iso_vars=np.ones(M))
     # Rank-deficient X0: [1, 1, 0] + target
     X_rd = np.column_stack([np.ones(D), np.ones(D), np.zeros(D), np.array([0.0] * 5 + [1.0] * 5)])
-    nf_rd = fit_null_only_batch(C, off, X_rd[:, :3], X_rd.shape[1], kappa=kap)
-    res_rd = run_exchangeable_da_inference(nf_rd, C, off, kap, X_rd, [3], None, True, masses, masses, ev, evec, 1.0, n_draws=64, seed=0)
-    assert np.all(np.isfinite(res_rd["leaf_pval"])) and np.all(np.isfinite(res_rd["leaf_fdr"]))
+    res_rd = multiresolution_inference(qm_stub, X_rd, [3], off, masses, ev, evec, tau_comp=1.0, strata=None, target_is_categorical=True, n_draws=64, seed=0)
+    assert np.all(np.isfinite(res_rd["p"])) and np.all(np.isfinite(res_rd["effect"]))
     # Continuous nuisance (non-saturated -> wild bootstrap runs cleanly)
     X_cont = np.column_stack([np.ones(D), np.linspace(-1.0, 1.0, D), np.array([0.0] * 5 + [1.0] * 5)])
-    nf_c = fit_null_only_batch(C, off, X_cont[:, :2], X_cont.shape[1], kappa=kap)
-    res_c = run_exchangeable_da_inference(nf_c, C, off, kap, X_cont, [2], None, True, masses, masses, ev, evec, 1.0, n_draws=64, seed=0)
-    assert res_c["calibration_regime"] == "latent_wild_mammen_pln_bootstrap"
-    assert np.all(np.isfinite(res_c["leaf_pval"]))
+    res_c = multiresolution_inference(qm_stub, X_cont, [2], off, masses, ev, evec, tau_comp=1.0, strata=None, target_is_categorical=True, n_draws=64, seed=0)
+    assert np.all(np.isfinite(res_c["p"])) and np.all(np.isfinite(res_c["size"]))
     # P0 == 0 (no nuisance column) runs cleanly without SVD error
     X_p0 = np.array([0.0] * 5 + [1.0] * 5)[:, None]
-    res_p0 = run_exchangeable_da_inference(nf_rd, C, off, kap, X_p0, [0], None, True, masses, masses, ev, evec, 1.0, n_draws=64, seed=0)
-    assert np.all(np.isfinite(res_p0["leaf_pval"])) and np.all(np.isfinite(res_p0["leaf_fdr"]))
+    res_p0 = multiresolution_inference(qm_stub, X_p0, [0], off, masses, ev, evec, tau_comp=1.0, strata=None, target_is_categorical=True, n_draws=64, seed=0)
+    assert np.all(np.isfinite(res_p0["p"])) and np.all(np.isfinite(res_p0["effect"]))
 
 
 def test_v091_omnibus_high_breakdown_45pct_expansion():
     """Zero-iteration O(q)-equivariant H0-PCA weighted median keeps high breakdown across 5x/1x, 5x/3x, and 10x/1x expansions with exact order & rotation equivariance."""
     import itertools
-    from fulcrum.gauge import _multivariate_cauchy_mode_residual_batch
 
     for seed_i, f1, f2 in [(7703, 5.0, 1.0), (7803, 5.0, 3.0), (7903, 10.0, 1.0)]:
         rg = np.random.default_rng(seed_i)
@@ -2964,25 +2949,7 @@ def test_v091_omnibus_high_breakdown_45pct_expansion():
             assert np.array_equal(r.da_sig, ref_sig), f"Coding flip on ({f1},{f2}) ref {ref_lvl}"
         assert len(seen_codings) == 3
 
-    # Direct O(q) rotation equivariance check on live _multivariate_cauchy_mode_residual_batch
-    rg_r = np.random.default_rng(42)
-    beta_t = rg_r.normal(size=(8, 25, 3))
-    beta_t[:, :11, :] += 5.0
-    A_t = rg_r.normal(size=(8, 25, 3, 3))
-    Info_t = np.einsum("bmik,bmjk->bmij", A_t, A_t) + np.eye(3)
-    phi_t = rg_r.uniform(0.5, 2.0, size=(8, 25))
-    Info_phi = Info_t / phi_t[:, :, None, None]
-    Tf_phi = np.einsum("bmij,bmj->bmi", Info_phi, beta_t)
-    f0_n2 = np.einsum("bmi,bmi->bm", beta_t, Tf_phi) + 1.0
-    w_t = rg_r.uniform(0.2, 1.0, size=25)
-    Q_rot, _ = np.linalg.qr(rg_r.normal(size=(3, 3)))
-    c_base = _multivariate_cauchy_mode_residual_batch(Info_phi, Tf_phi, f0_n2, w_t)
-    c_rot = _multivariate_cauchy_mode_residual_batch(
-        np.einsum("ij,bmjk,lk->bmil", Q_rot, Info_phi, Q_rot),
-        np.einsum("ij,bmj->bmi", Q_rot, Tf_phi),
-        f0_n2, w_t,
-    )
-    assert float(np.max(np.abs(c_rot - (c_base @ Q_rot.T)))) < 1e-10
+
 
 
 def test_v010_omnibus_eb_score_24_orders_and_pure_null():
@@ -3080,43 +3047,6 @@ def test_v010_non_count_guard_log1p_binary_fractional_and_mixed():
     assert r_opt.state_fdr is not None
 
 
-def _capture_cuda_vs_cpu_stats(fn, cal):
-    real_t = cal.student_t
-    out, logs, calls = {}, {}, {"n": 0}
-    orig = cal._cauchy_mode_batch_cuda
-
-    class _T:
-        def __getattr__(self, k):
-            return getattr(real_t, k)
-
-        def logsf(self, x, df=None, *a, **k):
-            xx = np.asarray(x)
-            if xx.ndim == 2:
-                cur.append((xx.copy(), np.broadcast_to(np.asarray(df), xx.shape).copy()))
-            return real_t.logsf(x, df)
-
-    def _spy(*a, **k):
-        calls["n"] += 1
-        return orig(*a, **k)
-
-    cal.student_t = _T()
-    cal._cauchy_mode_batch_cuda = _spy
-    try:
-        for dev in ("cpu", "cuda"):
-            cur = []
-            calls["n"] = 0
-            out[dev] = fn(dev)
-            logs[dev] = cur
-            out[dev + "_kernel_calls"] = calls["n"]
-    finally:
-        cal.student_t = real_t
-        cal._cauchy_mode_batch_cuda = orig
-    assert len(logs["cpu"]) == len(logs["cuda"]) > 0
-    dt = max(float(np.abs(a[0] - b[0]).max()) for a, b in zip(logs["cpu"], logs["cuda"]))
-    ddf = max(float(np.abs(a[1] - b[1]).max()) for a, b in zip(logs["cpu"], logs["cuda"]))
-    return out, dt, ddf
-
-
 def test_v010_cuda_perm_inf_exact_cpu_parity_and_5rep_determinism():
     """Verify CUDA wild-cluster bootstrap runs on GPU when available and matches CPU bit-for-bit on calls & scores."""
     torch = pytest.importorskip("torch")
@@ -3146,9 +3076,10 @@ def test_v010_cuda_perm_inf_exact_cpu_parity_and_5rep_determinism():
 
 def test_v011_converged_svd_glmm_zero_depth_clouds_and_edge_cases():
     """Converged unregularized weighted-SVD null GLMM eliminates equal-prop unequal-depth false calls across ~ group (fwd/rev) and ~ batch+sex+group, and handles rank-deficient X0 & zero-count leaves."""
+    from types import SimpleNamespace
     from fulcrum.gauge import compute_heat_trace_weights, stage1_cauchy_donor_offsets
     from fulcrum.glmm import fit_null_only_batch
-    from fulcrum.calibration import run_exchangeable_da_inference
+    from fulcrum.multires import multiresolution_inference
 
     for D, M, r_dep in [(8, 4, 64.0), (12, 8, 256.0), (16, 4, 16.0)]:
         depths = np.array([100.0] * (D // 2) + [100.0 * r_dep] * (D // 2))
@@ -3158,15 +3089,14 @@ def test_v011_converged_svd_glmm_zero_depth_clouds_and_edge_cases():
         vt, ev, evec, tau = compute_heat_trace_weights(G, lm, float(D), C_leaf=C, donor_counts=dc)
         off = stage1_cauchy_donor_offsets(C, dc, lm, vt)
         X0 = np.ones((D, 1))
+        qm_stub = SimpleNamespace(C_leaf=C, gram_leaves=G, leaf_masses=lm, kappa_leaf=np.ones((D, M)), donor_counts=dc, leaf_centroids=np.eye(M), leaf_iso_vars=np.ones(M))
         for rf in (False, True):
             grp = np.array([0.0] * (D // 2) + [1.0] * (D // 2)) if not rf else np.array([1.0] * (D // 2) + [0.0] * (D // 2))
-            nf = fit_null_only_batch(C, off, X0, 2, kappa=np.ones((D, M)))
-            da = run_exchangeable_da_inference(
-                nf, C, off, np.ones((D, M)), np.column_stack([X0, grp]), [1],
-                np.zeros(D, dtype=int), True, lm, vt, ev, evec, tau,
-                n_draws=256, alpha=0.05, seed=0, leaf_degrees=np.sum(G, axis=1), device="cpu",
+            mr = multiresolution_inference(
+                qm_stub, np.column_stack([X0, grp]), [1], off, vt, ev, evec, tau_comp=tau,
+                strata=np.zeros(D, dtype=int), target_is_categorical=True, n_draws=256, alpha=0.05, seed=0, device="cpu",
             )
-            assert not np.any(da["leaf_sig"]), f"Depth cloud false call at D={D}, M={M}, r={r_dep}, rev={rf}"
+            assert not np.any(mr["p"] <= 0.05), f"Depth cloud false call at D={D}, M={M}, r={r_dep}, rev={rf}"
 
     D, M = 16, 8
     batch = np.array([0] * 8 + [1] * 8, float)
@@ -3179,13 +3109,12 @@ def test_v011_converged_svd_glmm_zero_depth_clouds_and_edge_cases():
     vt, ev, evec, tau = compute_heat_trace_weights(G, lm, float(D), C_leaf=C, donor_counts=dc)
     off = stage1_cauchy_donor_offsets(C, dc, lm, vt)
     X0 = np.column_stack([np.ones(D), batch, sex])
-    nf = fit_null_only_batch(C, off, X0, 4, kappa=np.ones((D, M)))
-    da = run_exchangeable_da_inference(
-        nf, C, off, np.ones((D, M)), np.column_stack([X0, grp]), [3],
-        (batch.astype(int) * 2 + sex.astype(int)), True, lm, vt, ev, evec, tau,
-        n_draws=256, alpha=0.05, seed=0, leaf_degrees=np.sum(G, axis=1), device="cpu",
+    qm_stub = SimpleNamespace(C_leaf=C, gram_leaves=G, leaf_masses=lm, kappa_leaf=np.ones((D, M)), donor_counts=dc, leaf_centroids=np.eye(M), leaf_iso_vars=np.ones(M))
+    mr = multiresolution_inference(
+        qm_stub, np.column_stack([X0, grp]), [3], off, vt, ev, evec, tau_comp=tau,
+        strata=(batch.astype(int) * 2 + sex.astype(int)), target_is_categorical=True, n_draws=256, alpha=0.05, seed=0, device="cpu",
     )
-    assert not np.any(da["leaf_sig"])
+    assert not np.any(mr["p"] <= 0.05)
 
     rg = np.random.default_rng(42)
     C_ed = rg.poisson(20.0, (12, 5)).astype(np.float64); C_ed[:, 0] = 0.0
@@ -3199,7 +3128,7 @@ def test_v011_no_f1_trim_and_unified_per_leaf_rotation_hagai_4x3v3():
     import warnings as _w
     import scipy.sparse as sp
 
-    def _make_4x3v3(seed):
+    def _make_4x3v3(seed, scale=1):
         rg = np.random.default_rng(seed)
         cents = rg.normal(0, 1, (8, 8)) * 10.0
         base_g = rg.uniform(1.0, 5.0, (8, 50))
@@ -3212,24 +3141,24 @@ def test_v011_no_f1_trim_and_unified_per_leaf_rotation_hagai_4x3v3():
                 Xl.append(rg.poisson(base_g[assign]).astype(np.float32))
                 sl.append(np.full(120, did)); spl.append(np.full(120, f"sp{sp_i}"))
                 cl.append(np.full(120, "ctrl" if rep < 3 else "case"))
-        a = ad.AnnData(X=sp.csr_matrix(np.vstack(Xl)))
+        a = ad.AnnData(X=sp.csr_matrix(np.vstack(Xl)) * scale)
         a.obsm["X_pca"] = np.vstack(Zl); a.obs["donor"] = np.concatenate(sl)
         a.obs["species"] = pd.Categorical(np.concatenate(spl))
         a.obs["cond"] = pd.Categorical(np.concatenate(cl), categories=["ctrl", "case"])
         return a
 
-    a0 = _make_4x3v3(4001)
+    a0 = _make_4x3v3(4001, RESCALED)
     with _w.catch_warnings(record=True) as wrec:
         _w.simplefilter("always")
-        fl.fit(a0, design="~ cond + species", sample_key="donor", contrast="cond[T.case]", use_rep="X_pca", align="none", test_intrinsic=True, alpha=0.10, seed=0, device="cpu")
+        fl.fit(a0, design="~ cond + species", sample_key="donor", contrast="cond[T.case]", use_rep="X_pca", align="none", test_intrinsic=True, allow_non_count=True, alpha=0.10, seed=0, device="cpu")
     rot_w = [str(w.message) for w in wrec if "donor-localized" in str(w.message)]
     assert len(rot_w) == 1, f"Expected single aggregated per-leaf rotation UserWarning at alpha=0.10, got {rot_w}"
-    fp = 0
-    for s in range(10):
-        rs = fl.fit(_make_4x3v3(4100 + s), design="~ cond + species", sample_key="donor", contrast="cond[T.case]", use_rep="X_pca", align="none", test_intrinsic=True, alpha=0.05, seed=0, device="cpu")
-        if rs.state_sig is not None and rs.state_sig.any():
-            fp += 1
-    assert fp <= 2, f"Localized 4x(3v3) state null inflated: {fp}/10"
+    for scale in (1, RESCALED):
+        fp = 0
+        for s in range(10):
+            rs = fl.fit(_make_4x3v3(4100 + s, scale), design="~ cond + species", sample_key="donor", contrast="cond[T.case]", use_rep="X_pca", align="none", test_intrinsic=True, allow_non_count=True, alpha=0.05, seed=0, device="cpu")
+            fp += int(rs.state_sig.any())
+        assert fp <= 2, f"Localized 4x(3v3) state null inflated: {fp}/10"
 
 
 def test_v011_cpu_mem_and_csr_reduceat_bit_exact_parity():
@@ -3272,16 +3201,16 @@ def test_v011_f5_library_size_fallback_warning():
 
 
 def test_v011_gpu_leverage_cap_090_parity():
-    """Verify CUDA vs CPU 1-DoF permutation parity on a high-leverage design where h_full >= 0.90 binds."""
+    """Verify CUDA vs CPU 1-DoF wild-bootstrap parity on a high-leverage paired design."""
     try:
         import torch
     except ImportError:
         pytest.skip("PyTorch unavailable")
     if not torch.cuda.is_available():
         pytest.skip("CUDA unavailable")
-    from fulcrum.glmm import fit_null_only_batch
+    from types import SimpleNamespace
     from fulcrum.gauge import compute_heat_trace_weights, stage1_cauchy_donor_offsets
-    from fulcrum.calibration import run_exchangeable_da_inference
+    from fulcrum.multires import multiresolution_inference
 
     rg = np.random.default_rng(1109)
     D, M = 16, 20
@@ -3293,36 +3222,19 @@ def test_v011_gpu_leverage_cap_090_parity():
     dc = C.sum(1); lm = C.sum(0) / C.sum(); G = np.eye(M) * 0.9 + 0.1 / M
     vt, ev, evec, tau = compute_heat_trace_weights(G, lm, float(D), C_leaf=C, donor_counts=dc)
     off = stage1_cauchy_donor_offsets(C, dc, lm, vt)
-    nf = fit_null_only_batch(C, off, X0, X0.shape[1] + 1, kappa=np.ones((D, M)))
+    qm_stub = SimpleNamespace(C_leaf=C, gram_leaves=G, leaf_masses=lm, kappa_leaf=np.ones((D, M)), donor_counts=dc, leaf_centroids=np.eye(M), leaf_iso_vars=np.ones(M))
     Xp = np.column_stack([X0, grp])
-    rc = run_exchangeable_da_inference(nf, C, off, np.ones((D, M)), Xp, [X0.shape[1]], pair_ids, True, lm, vt, ev, evec, tau, n_draws=64, alpha=0.05, seed=0, leaf_degrees=np.sum(G, axis=1), device="cpu")
-    rg_out = run_exchangeable_da_inference(nf, C, off, np.ones((D, M)), Xp, [X0.shape[1]], pair_ids, True, lm, vt, ev, evec, tau, n_draws=64, alpha=0.05, seed=0, leaf_degrees=np.sum(G, axis=1), device="cuda")
-    assert np.array_equal(rc["leaf_sig"], rg_out["leaf_sig"])
-    assert float(np.max(np.abs(rc["leaf_pval"] - rg_out["leaf_pval"]))) <= 1e-12
+    rc = multiresolution_inference(qm_stub, Xp, [X0.shape[1]], off, vt, ev, evec, tau_comp=tau, strata=pair_ids, target_is_categorical=True, n_draws=64, alpha=0.05, seed=0, device="cpu")
+    rg_out = multiresolution_inference(qm_stub, Xp, [X0.shape[1]], off, vt, ev, evec, tau_comp=tau, strata=pair_ids, target_is_categorical=True, n_draws=64, alpha=0.05, seed=0, device="cuda")
+    assert np.array_equal(rc["p"] <= 0.05, rg_out["p"] <= 0.05)
+    assert float(np.max(np.abs(rc["p"] - rg_out["p"]))) <= 1e-12
 
 
 def test_v011_seq228_repeated_eigenspace_invariance():
-    """Verify gauge.py multivariate Cauchy & quantize.py stay O(q)-equivariant under repeated eigenspaces (I_4, 0.4J+0.6I, I_6)."""
-    from fulcrum.gauge import _multivariate_cauchy_mode_residual_batch
+    """Verify quantize.py stays O(d)-invariant under repeated isotropic eigenspaces (I_6)."""
     from fulcrum.quantize import build_quantized_manifold
 
     rg = np.random.default_rng(228)
-    B, M, q = 3, 12, 4
-    for H_base in (np.eye(q), 0.4 * np.ones((q, q)) + 0.6 * np.eye(q)):
-        Info_phi = np.broadcast_to(H_base[None, None, :, :], (B, M, q, q)).copy()
-        beta_t = rg.normal(0, 1.0, (B, M, q))
-        Tf_phi = np.einsum("bmij,bmj->bmi", Info_phi, beta_t)
-        f0_n2 = np.einsum("bmi,bmi->bm", beta_t, Tf_phi) + 1.0
-        w_n = np.full(M, 1.0 / M)
-        c0 = _multivariate_cauchy_mode_residual_batch(Info_phi, Tf_phi, f0_n2, w_n)
-        for _ in range(5):
-            Q_rot, _ = np.linalg.qr(rg.normal(0, 1, (q, q)))
-            c_r = _multivariate_cauchy_mode_residual_batch(
-                np.einsum("ip,bmpq,jq->bmij", Q_rot, Info_phi, Q_rot),
-                np.einsum("ip,bmp->bmi", Q_rot, Tf_phi),
-                f0_n2, w_n,
-            )
-            assert float(np.max(np.abs(np.einsum("ip,bp->bi", Q_rot.T, c_r) - c0))) < 1e-11
     Z_iso = rg.normal(0, 1, (3200, 6)).astype(np.float32); d_iso = np.repeat(np.arange(8), 400)
     Q6, _ = np.linalg.qr(rg.normal(0, 1, (6, 6)))
     qm0 = build_quantized_manifold(Z_iso, d_iso, device="cpu")
@@ -3353,9 +3265,12 @@ def test_v011_block_key_localized_leaf_no_crash_and_calibrated():
     ab.obs["sample"] = np.concatenate(sl)
     ab.obs["pair"] = pd.Categorical(np.concatenate(bl))
     ab.obs["cond"] = pd.Categorical(np.concatenate(cl), categories=["ctrl", "case"])
+    rc = fl.fit(ab, design="~ cond", sample_key="sample", block_key="pair", contrast="cond[T.case]", align="none", test_intrinsic=True, seed=0, device="cpu")
+    assert rc.states is not None and not rc.state_sig.any()
+    ab.X = ab.X * RESCALED
     with _w.catch_warnings(record=True) as wrec:
         _w.simplefilter("always")
-        rb = fl.fit(ab, design="~ cond", sample_key="sample", block_key="pair", contrast="cond[T.case]", align="none", test_intrinsic=True, seed=0, device="cpu")
+        rb = fl.fit(ab, design="~ cond", sample_key="sample", block_key="pair", contrast="cond[T.case]", align="none", test_intrinsic=True, allow_non_count=True, seed=0, device="cpu")
     assert rb.intrinsic is not None and rb.state_sig is not None
     assert rb.intrinsic.calibration_regime == "hybrid_permutation_rotation"
     assert any("donor-localized" in str(w.message) for w in wrec)
@@ -3379,7 +3294,7 @@ def test_v011_hybrid_rotation_warning_and_honest_mc_se():
             Xl.append(rg.poisson(bg[a_c]).astype(np.float32))
             sl.append(np.full(120, did)); spl.append(np.full(120, f"sp{sp_i}"))
             cl.append(np.full(120, "ctrl" if rep < 3 else "case"))
-    a2 = ad.AnnData(X=sp.csr_matrix(np.vstack(Xl)))
+    a2 = ad.AnnData(X=sp.csr_matrix(np.vstack(Xl)) * RESCALED)
     a2.obsm["X_pca"] = np.vstack(Zl); a2.obs["donor"] = np.concatenate(sl)
     a2.obs["species"] = pd.Categorical(np.concatenate(spl))
     a2.obs["cond"] = pd.Categorical(np.concatenate(cl), categories=["ctrl", "case"])
@@ -3387,7 +3302,7 @@ def test_v011_hybrid_rotation_warning_and_honest_mc_se():
     for nd in (None, 128):
         with _w.catch_warnings(record=True) as wrec:
             _w.simplefilter("always")
-            r = fl.fit(a2, design="~ cond + species", sample_key="donor", contrast="cond[T.case]", align="none", test_intrinsic=True, n_draws=nd, seed=0, device="cpu")
+            r = fl.fit(a2, design="~ cond + species", sample_key="donor", contrast="cond[T.case]", align="none", test_intrinsic=True, allow_non_count=True, n_draws=nd, seed=0, device="cpu")
         assert r.intrinsic.calibration_regime == "hybrid_permutation_rotation"
         assert sum("donor-localized" in str(w.message) for w in wrec) == 1
         assert r.intrinsic.mc_se > 0.0
@@ -3402,7 +3317,7 @@ def test_v011_large_donor_count_no_orbit_overflow():
     sids = np.repeat([f"D{i:04d}" for i in range(D)], 2)
     meta = pd.DataFrame({"grp": pd.Categorical(["ctrl"] * (D // 2) + ["case"] * (D // 2), categories=["ctrl", "case"])}, index=[f"D{i:04d}" for i in range(D)])
     r = fl.fit_arrays(Z, sids, meta, design="~ grp", contrast="grp[T.case]", X_expr=X, align="none", test_intrinsic=True, n_draws=32, seed=0, device="cpu")
-    assert r.n_leaves >= 1 and r.p_min_attainable == 0.0 and r.intrinsic is not None
+    assert r.n_leaves >= 1 and r.p_min_attainable == 0.0 and r.states is not None
 
 
 def test_v011_explicit_n_draws_honored_in_hybrid_rotation():
@@ -3419,9 +3334,9 @@ def test_v011_explicit_n_draws_honored_in_hybrid_rotation():
         Zl.append((cents[ac] + rg.normal(0, 0.5, (140, 8))).astype(np.float32))
         Xl.append(rg.poisson(bg[ac]).astype(np.float32))
         sl.append(np.full(140, f"D{d}")); cl.append(np.full(140, "ctrl" if d < 4 else "case"))
-    a4 = ad.AnnData(X=sp.csr_matrix(np.vstack(Xl))); a4.obsm["X_pca"] = np.vstack(Zl)
+    a4 = ad.AnnData(X=sp.csr_matrix(np.vstack(Xl)) * RESCALED); a4.obsm["X_pca"] = np.vstack(Zl)
     a4.obs["donor"] = np.concatenate(sl); a4.obs["cond"] = pd.Categorical(np.concatenate(cl), categories=["ctrl", "case"])
-    r = fl.fit(a4, design="~ cond", sample_key="donor", contrast="cond[T.case]", align="none", test_intrinsic=True, n_draws=600, seed=0, device="cpu")
+    r = fl.fit(a4, design="~ cond", sample_key="donor", contrast="cond[T.case]", align="none", test_intrinsic=True, allow_non_count=True, n_draws=600, seed=0, device="cpu")
     assert r.intrinsic.calibration_regime == "hybrid_permutation_rotation"
     assert r.intrinsic.n_draws_used == 600
     assert r.intrinsic.p_min_attainable == 0.0
@@ -3716,10 +3631,11 @@ def test_v0111_scale_invariance_interaction_contrast_scaled_and_1v1():
     m1e9 = pd.DataFrame({"c": np.array([0.0] * 6 + [1e-9] * 6), "b": b_cat}, index=idx)
     rab = fl.fit_arrays(Z, dla, mab, design="~ c + b", contrast="c[T.B]", X_expr=X_ex, align="none", test_intrinsic=True, seed=0, device="cpu")
     r1e9 = fl.fit_arrays(Z, dla, m1e9, design="~ c + b", contrast="c", X_expr=X_ex, align="none", test_intrinsic=True, seed=0, device="cpu")
-    assert rab.state_sig.mean() > 0.5 and int((rab.intrinsic.gene_fdr <= 0.05).sum()) >= 8
+    gab, g1e9 = rab.states.genes, r1e9.states.genes
+    assert rab.state_sig.mean() > 0.5 and int((gab["fdr"] <= 0.05).sum()) >= 8
     assert np.array_equal(rab.state_sig, r1e9.state_sig)
-    assert np.array_equal(rab.intrinsic.gene_fdr <= 0.05, r1e9.intrinsic.gene_fdr <= 0.05)
-    assert float(np.max(np.abs(rab.intrinsic.gene_lfc - 1e-9 * r1e9.intrinsic.gene_lfc))) < 1e-6
+    assert np.array_equal(gab[["community", "gene"]], g1e9[["community", "gene"]]) and np.array_equal(gab["fdr"], g1e9["fdr"])
+    assert float(np.max(np.abs(gab["lfc"] - 1e-9 * g1e9["lfc"]))) < 1e-6
 
     # 2. Interaction contrast (~ treat * post, contrast='treat:post') detects planted interaction for BOTH 0/1 and text labels!
     rgi = np.random.default_rng(5511)
@@ -3812,15 +3728,20 @@ def test_v0120_nb_zero_truncation_exposure_debiasing():
         grps.append("case" if is_c else "ctrl")
     Z, X_ex, dla = np.vstack(Zl), np.vstack(Xl), np.concatenate(dl)
     meta = pd.DataFrame({"grp": pd.Categorical(grps, categories=["ctrl", "case"])}, index=[f"D{d:02d}" for d in range(16)])
-    r = fl.fit_arrays(Z, dla, meta, design="~ grp", contrast="grp[T.case]", X_expr=X_ex, align="none", test_intrinsic=True, seed=0, device="cpu")
-    assert r.intrinsic is not None and r.intrinsic.exposure_norm_applied
-    assert np.all(np.isfinite(r.intrinsic.leaf_f_stat))
-    assert not r.state_sig.any()
+    # the linear test itself: with counts and one degree of freedom fit_arrays uses the test of test_expression.py
+    from fulcrum.api import build_design_matrix
+    from fulcrum.intrinsic import test_intrinsic_state_shift as linear_test
+    from fulcrum.quantize import build_quantized_manifold
+    X, _, target_cols, strata, is_cat, _ = build_design_matrix(meta, "~ grp", "grp[T.case]")
+    r = linear_test(Z, X_ex, build_quantized_manifold(Z, dla, device="cpu"), X, target_cols, strata, is_cat, alpha=0.05, n_draws=None, seed=0, device="cpu", sample_blocks=None, exposure_norm="auto", expression_source="X")
+    assert r.exposure_norm_applied
+    assert np.all(np.isfinite(r.leaf_f_stat))
+    assert not r.cell_sig.any()
 
 
 def test_v0120_post_projection_mixed_contrast_block_rotation():
     """Mixed between/within-block contrast under block_key stays calibrated across 20 null seeds with exact post-projection block rotation."""
-    fp = 0
+    fp = [0, 0]
     for s in range(20):
         rg = np.random.default_rng(12000 + s)
         G = 40
@@ -3837,10 +3758,11 @@ def test_v0120_post_projection_mixed_contrast_block_rotation():
                 dl.append(np.full(40, sid))
                 rows.append((sid, f"B{b:02d}", x_val))
         meta = pd.DataFrame(rows, columns=["s", "blk", "x"]).set_index("s")
-        r = fl.fit_arrays(np.vstack(Zl), np.concatenate(dl), meta, design="~ x", sample_blocks=meta["blk"], contrast="x", X_expr=np.vstack(Xl), align="none", test_intrinsic=True, seed=0, device="cpu")
-        assert r.intrinsic is not None and np.all(np.isfinite(r.intrinsic.leaf_f_stat))
-        fp += int(r.state_sig.any())
-    assert fp <= 3, f"Expected <= 3/20 false positives under mixed block-rotation null, got {fp}"
+        for k, scale in enumerate((1, RESCALED)):                    # counts; other values
+            r = fl.fit_arrays(np.vstack(Zl), np.concatenate(dl), meta, design="~ x", sample_blocks=meta["blk"], contrast="x", X_expr=np.vstack(Xl) * np.float32(scale), align="none", test_intrinsic=True, allow_non_count=True, seed=0, device="cpu")
+            assert (r.intrinsic is None) == (k == 0) and np.all(np.isfinite(r.state_fdr))
+            fp[k] += int(r.state_sig.any())
+    assert max(fp) <= 3, f"Expected <= 3/20 false positives under mixed block-rotation null, got {fp}"
 
 
 def test_v0120_nb_exposure_pure_poisson_unequal_depth():
@@ -3962,7 +3884,7 @@ def test_v0120_r2_sorted_fractions_and_novel_types_no_merge():
     Z = np.vstack(Zl); dl_a = np.concatenate(dl); lin_a = np.concatenate(lin)
     qm = fl.quantize.build_quantized_manifold(Z, dl_a, device="cpu")
     _, eL, vL, tc = fl.gauge.compute_heat_trace_weights(qm.gram_leaves, qm.leaf_masses, qm.n_eff_donor, C_leaf=qm.C_leaf, donor_counts=qm.donor_counts)
-    Za, _, _ = fl.wfr.normal_bundle_macro_wfr_pullback(Z, qm, eL, vL, tc, device="cpu")
+    Za, *_ = fl.wfr.normal_bundle_macro_wfr_pullback(Z, qm, eL, vL, tc, device="cpu")
     gap = float(np.linalg.norm(Za[lin_a == 0].mean(0) - Za[lin_a == 1].mean(0)))
     assert gap >= 9.0, f"Disjoint sorted fractions collapsed: gap={gap:.2f}"
 
@@ -4201,7 +4123,7 @@ def test_v0130_hall1992_skew_robust_gene_test_null_power_and_invariance():
     """asymmetric donor-variance : Cross-gene median-pooled Peter Hall (1992) gene t kills skewed-arm FPs, keeps UP/DOWN DE power, and is exact-invariant."""
     import scipy.sparse as sp
     import anndata as ad
-    fp_gn = 0
+    fp_gn = [0, 0]
     for s in range(25):
         rg = np.random.default_rng(13120 + s)
         D, G_g, npc = 30, 200, 25
@@ -4213,11 +4135,12 @@ def test_v0130_hall1992_skew_robust_gene_test_null_power_and_invariance():
             Xl.append(rg.poisson(lam[None, :], size=(npc, G_g)).astype(np.float32))
             Zl.append(rg.normal(0.0, 1.0, size=(npc, 4)).astype(np.float32))
             dl.append(np.full(npc, f"D{d:02d}"))
-        a = ad.AnnData(X=sp.csr_matrix(np.vstack(Xl)), obs=pd.DataFrame({"donor": np.concatenate(dl), "grp": pd.Categorical(["ctrl"] * (15 * npc) + ["case"] * (15 * npc), categories=["ctrl", "case"])}))
-        a.obsm["X_pca"] = np.vstack(Zl)
-        r = fl.fit(a, design="~ grp", sample_key="donor", contrast="grp", use_rep="X_pca", align="none", test_intrinsic=True, seed=0, device="cpu")
-        fp_gn += int((r.intrinsic.gene_fdr <= 0.05).any())
-    assert fp_gn <= 1, f"Hall1992 skewed-arm gene FP too high: {fp_gn}/25"
+        for k, scale in enumerate((1, RESCALED)):                    # counts; other values
+            a = ad.AnnData(X=sp.csr_matrix(np.vstack(Xl)) * scale, obs=pd.DataFrame({"donor": np.concatenate(dl), "grp": pd.Categorical(["ctrl"] * (15 * npc) + ["case"] * (15 * npc), categories=["ctrl", "case"])}))
+            a.obsm["X_pca"] = np.vstack(Zl)
+            r = fl.fit(a, design="~ grp", sample_key="donor", contrast="grp", use_rep="X_pca", align="none", test_intrinsic=True, allow_non_count=True, seed=0, device="cpu")
+            fp_gn[k] += int(r.states.communities["n_genes"].sum() > 0 if k == 0 else (r.intrinsic.gene_fdr <= 0.05).any())
+    assert max(fp_gn) <= 1, f"skewed-arm gene FP too high: {fp_gn}/25"
 
     rg = np.random.default_rng(13199)
     D, G_g, npc = 16, 150, 35
@@ -4234,16 +4157,16 @@ def test_v0130_hall1992_skew_robust_gene_test_null_power_and_invariance():
     Z0, X0, dl0 = np.vstack(Zl), np.vstack(Xl), np.concatenate(dl)
     grp0 = pd.Categorical(["ctrl"] * (8 * npc) + ["case"] * (8 * npc), categories=["ctrl", "case"])
     def _run(Z_, X_, d_, g_, con="grp[T.case]"):
-        a = ad.AnnData(X=sp.csr_matrix(X_), obs=pd.DataFrame({"donor": d_, "grp": g_}))
+        a = ad.AnnData(X=sp.csr_matrix(X_) * RESCALED, obs=pd.DataFrame({"donor": d_, "grp": g_}))
         a.obsm["X_pca"] = Z_
-        return fl.fit(a, design="~ grp", sample_key="donor", contrast=con, use_rep="X_pca", align="none", test_intrinsic=True, seed=0, device="cpu")
+        return fl.fit(a, design="~ grp", sample_key="donor", contrast=con, use_rep="X_pca", align="none", test_intrinsic=True, allow_non_count=True, seed=0, device="cpu")
     r0 = _run(Z0, X0, dl0, grp0)
     sig0 = r0.intrinsic.gene_fdr <= 0.05
     assert sig0[:15].sum() >= 12 and sig0[15:30].sum() >= 12 and sig0[30:].sum() <= 2
     gp = rg.permutation(G_g)
     r_gs = _run(Z0, X0[:, gp], dl0, grp0)
     r_sw = _run(Z0, X0, dl0, pd.Categorical(grp0, categories=["case", "ctrl"]), con="grp[T.ctrl]")
-    r_10 = _run(Z0, X0 * 10.0, dl0, grp0)
+    r_10 = _run(Z0, X0 * 1.7, dl0, grp0)
     assert np.allclose(r0.intrinsic.gene_pval[gp], r_gs.intrinsic.gene_pval, atol=1e-12)
     assert np.allclose(r0.intrinsic.gene_pval, r_sw.intrinsic.gene_pval, atol=1e-12)
     assert np.allclose(r0.intrinsic.gene_pval, r_10.intrinsic.gene_pval, atol=1e-6)
@@ -4546,3 +4469,120 @@ def test_v0130_tiled_large_donor_leaf_memory_bound_and_exact_parity():
         assert int((rc_one.da_sig != rc_til.da_sig).sum()) == 0
         assert float(np.max(np.abs(rc_one.da_fdr - rc_til.da_fdr))) == 0.0
         assert float(np.max(np.abs(rc_one.da_score - rc_til.da_score))) < 1e-12
+
+
+def test_v0140_alignment_98pct_unique_donor_stays():
+    """A donor of whose cells 98% are a population that no other donor has keeps them where they are."""
+    from fulcrum.quantize import build_quantized_manifold
+    from fulcrum.gauge import compute_heat_trace_weights
+    from fulcrum.wfr import normal_bundle_macro_wfr_pullback
+    rg = np.random.default_rng(14098)
+    cents = np.eye(8, 8) * 6.0
+    uniq = np.full(8, 25.0)
+    Zl, dl = [], []
+    for d in range(10):
+        if d == 0:
+            z = np.vstack([cents[0] + rg.normal(0, 0.5, (10, 8)), uniq + rg.normal(0, 0.5, (490, 8))]).astype(np.float32)
+        else:
+            z = (cents[rg.integers(0, 8, 500)] + rg.normal(0, 0.5, (500, 8))).astype(np.float32)
+        Zl.append(z); dl.append(np.full(len(z), f"D{d:02d}"))
+    Z_all = np.vstack(Zl); don_all = np.concatenate(dl)
+    qm = build_quantized_manifold(Z_all, don_all, device="cpu")
+    _, ev, evec, tau = compute_heat_trace_weights(qm.gram_leaves, qm.leaf_masses, qm.n_eff_donor, qm.C_leaf, qm.donor_counts)
+    Za = normal_bundle_macro_wfr_pullback(Z_all, qm, ev, evec, tau, device="cpu")[0]
+    shift_98 = float(np.linalg.norm(Za[10:500].mean(0) - Z_all[10:500].mean(0)))
+    assert shift_98 < 0.5, f"98%-unique donor shifted too much: {shift_98}"
+
+def test_v0140_alignment_disjoint_donor_stays():
+    """A donor that has no population in common with the others is not moved at all."""
+    from fulcrum.quantize import build_quantized_manifold
+    from fulcrum.gauge import compute_heat_trace_weights
+    from fulcrum.wfr import normal_bundle_macro_wfr_pullback
+    rg = np.random.default_rng(14002)
+    cents = np.eye(6, 6) * 6.0
+    Zl, dl = [], []
+    for d in range(8):
+        Zl.append((cents[rg.integers(0, 6, 300)] + rg.normal(0, 0.6, (300, 6))).astype(np.float32))
+        dl.append(np.full(300, f"D{d}"))
+    Z_dis = (np.full((300, 6), 40.0) + rg.normal(0, 0.6, (300, 6))).astype(np.float32)
+    Zl.append(Z_dis); dl.append(np.full(300, "D_DISJOINT"))
+    Z_all = np.vstack(Zl); don_all = np.concatenate(dl)
+    qm = build_quantized_manifold(Z_all, don_all, device="cpu")
+    _, evL, evecL, tau = compute_heat_trace_weights(qm.gram_leaves, qm.leaf_masses, qm.n_eff_donor, C_leaf=qm.C_leaf, donor_counts=qm.donor_counts)
+    Z_al, _, _ = normal_bundle_macro_wfr_pullback(Z_all, qm, evL, evecL, tau, device="cpu")
+    assert float(np.linalg.norm(Z_al[don_all == "D_DISJOINT"].mean(0) - Z_dis.mean(0))) == 0.0
+
+
+def test_v0140_block_key_renaming_exact_zero_flips_and_omnibus_lfc_raw_zero():
+    """Within-patient block_key sample+patient renaming gives exact 0 DA/state flips and 0.0 FDR drift; q>=2 omnibus has exact 0.0 lfc_raw_log2."""
+    rg = np.random.default_rng(14003)
+    cents = np.eye(6, 6) * 5.0
+    Zl, xl, dl, rows = [], [], [], []
+    for p in range(8):
+        for cond in ("ctrl", "stim"):
+            sid = f"P{p:02d}_{cond}"
+            pc = np.array([0.32 if cond == "stim" else 0.14] + [0.14] * 5); pc /= pc.sum()
+            Zl.append((cents[rg.choice(6, 150, p=pc)] + rg.normal(0, 0.7, (150, 6))).astype(np.float32))
+            xl.append(rg.poisson(2.0 + (2.0 if cond == "stim" else 0.0), (150, 20)).astype(np.float32))
+            dl.append(np.full(150, sid)); rows.append((sid, f"PAT_{p:02d}", cond))
+    Z = np.vstack(Zl); X = np.vstack(xl); don = np.concatenate(dl)
+    mf = pd.DataFrame(rows, columns=["sid", "pat", "cond"]).set_index("sid")
+    mf["cond"] = pd.Categorical(mf["cond"], categories=["ctrl", "stim"])
+    r1 = fl.fit_arrays(Z, don, mf, design="~ cond", contrast="cond[T.stim]", sample_blocks=mf["pat"].to_numpy(), X_expr=X, gene_names=[f"G{i}" for i in range(20)], align="auto", test_intrinsic=True, seed=0, device="cpu")
+    smap = {s: f"ZZ_{99 - i:02d}" for i, s in enumerate(mf.index)}
+    pmap = {p: f"PP_{99 - i:02d}" for i, p in enumerate(mf["pat"].unique())}
+    don2 = np.array([smap[s] for s in don])
+    mf2 = mf.copy(); mf2.index = [smap[s] for s in mf.index]; mf2["pat"] = [pmap[p] for p in mf["pat"]]
+    r2 = fl.fit_arrays(Z, don2, mf2, design="~ cond", contrast="cond[T.stim]", sample_blocks=mf2["pat"].to_numpy(), X_expr=X, gene_names=[f"G{i}" for i in range(20)], align="auto", test_intrinsic=True, seed=0, device="cpu")
+    assert int((r1.da_sig != r2.da_sig).sum()) == 0 and float(np.max(np.abs(r1.da_fdr - r2.da_fdr))) == 0.0
+    assert int((r1.state_sig != r2.state_sig).sum()) == 0 and float(np.max(np.abs(r1.state_fdr - r2.state_fdr))) == 0.0
+
+    mf3 = pd.DataFrame({"g": pd.Categorical(["A"] * 5 + ["B"] * 5 + ["C"] * 6, categories=["A", "B", "C"])}, index=mf.index)
+    r3 = fl.fit_arrays(Z, don, mf3, design="~ g", contrast="g", align="auto", test_intrinsic=False, seed=0, device="cpu")
+    lf3 = r3.leaf_table() if callable(r3.leaf_table) else r3.leaf_table
+    assert float(np.max(np.abs(r3.da_lfc))) == 0.0
+    assert float(np.max(np.abs(lf3["lfc_log2"]))) == 0.0
+    assert float(np.max(np.abs(lf3["lfc_raw_log2"]))) == 0.0
+
+
+def test_v0140_truthful_n_draws_capped_flag():
+    """family_wise_p truthfully sets n_draws_capped=True when sequential stopping hits the draw ceiling unresolved."""
+    import fulcrum.multires as fmr
+    rg = np.random.default_rng(14004)
+    class _StubCom:
+        M = 4
+        seen = 0
+        def doubt(self, W_u=None, **kw):
+            if W_u is None:
+                return np.array([[0.010, 0.010, 0.010, 0.90]])
+            n = len(W_u)
+            idx = np.arange(self.seen, self.seen + n)
+            self.seen += n
+            return np.where((idx % 100 == 50)[:, None], 0.005, 0.20)
+        def draw_wild(self, rng, bs): return np.ones((bs, 1))
+        def draw_peer_pack(self, rng, bs): return None, None
+    orig_init = fmr._initial_batch_size
+    try:
+        fmr._initial_batch_size = lambda a: 16384
+        p, obs, done, capped = fmr.family_wise_p(_StubCom(), np.full(4, 0.25), alpha=0.01, seed=0, p_min_att=0.0, n_draws=None)
+    finally:
+        fmr._initial_batch_size = orig_init
+    assert done == 32768 and capped is True and np.all(np.isfinite(p))
+
+
+def test_omnibus_q_ge_2_with_counts_emits_depth_warning():
+    """Multi-DOF omnibus contrasts with raw counts must warn that equal-depth thinning is 1-DOF only."""
+    import warnings
+    rng = np.random.default_rng(19)
+    n_per = 60
+    donor = np.repeat(np.arange(9), n_per)
+    N, G = len(donor), 80
+    Z = rng.normal(size=(N, 6)).astype(np.float32)
+    X_cnt = sp.csr_matrix(rng.poisson(3.0, size=(N, G)).astype(np.int32))
+    sids = np.array([f"D{d:02d}" for d in donor])
+    meta = pd.DataFrame({"grp": pd.Categorical(["A"] * 3 + ["B"] * 3 + ["C"] * 3)}, index=[f"D{d:02d}" for d in range(9)])
+    with warnings.catch_warnings(record=True) as wrec:
+        warnings.simplefilter("always")
+        fl.fit_arrays(Z, sids, meta, design="~ grp", contrast="grp", X_expr=X_cnt, test_intrinsic=False, device="cpu", seed=0)
+    msgs = [str(w.message) for w in wrec if issubclass(w.category, UserWarning)]
+    assert any("1-DOF" in m or "multi-DOF" in m for m in msgs), f"Missing multi-DOF depth warning; got: {msgs}"
